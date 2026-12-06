@@ -15,10 +15,6 @@ RUN printf 'server {\n\
 \n\
     resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;\n\
 \n\
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;\n\
-    add_header X-Content-Type-Options "nosniff" always;\n\
-    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;\n\
-\n\
     gzip on;\n\
     gzip_types text/plain text/css application/json application/javascript image/svg+xml;\n\
 \n\
@@ -33,10 +29,17 @@ RUN printf 'server {\n\
 \n\
     location /assets/ {\n\
         expires 30d;\n\
-        add_header Cache-Control "public, immutable";\n\
+        add_header Cache-Control "public, immutable" always;\n\
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;\n\
+        add_header X-Content-Type-Options "nosniff" always;\n\
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;\n\
     }\n\
 \n\
     location / {\n\
+        add_header Cache-Control "no-cache" always;\n\
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;\n\
+        add_header X-Content-Type-Options "nosniff" always;\n\
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;\n\
         try_files $uri $uri/ /index.html;\n\
     }\n\
 }\n' > /etc/nginx/conf.d/default.conf
