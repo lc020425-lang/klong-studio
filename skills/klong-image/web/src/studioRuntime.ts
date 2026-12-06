@@ -4,6 +4,7 @@ import {
   BUILTIN_VIDEO_SPECS,
   classifyModelKind,
   imageModelProtocol,
+  inferDetectedGroups,
   isExactImageModel,
   isNanoBananaModel,
   modelQualityOptions,
@@ -810,6 +811,7 @@ class BrowserRuntime implements StudioRuntime {
     })
     await this.failInterruptedJobs()
     void navigator.storage?.persist?.().catch(() => false)
+    await this.catalogSnapshot(false).catch(() => null)
     return this
   }
 
@@ -835,15 +837,8 @@ class BrowserRuntime implements StudioRuntime {
     if (method === 'GET' && url.pathname === '/api/health') return { ok: true, mode: 'browser' }
     if (url.pathname === '/api/agent/runtimes') {
       return {
-        runtimes: [
-          {
-            id: 'api',
-            name: '小恐龙 Agent',
-            badge: '内置',
-            available: true,
-            description: '浏览器内置多模态与词库检索助手',
-          },
-        ],
+        runtimes: this.browserAgentRuntimes(),
+        setup_prompts: this.browserSetupPrompts(),
       }
     }
     if (method === 'GET' && url.pathname === '/api/catalog') return this.catalogSnapshot(false)
@@ -892,7 +887,18 @@ class BrowserRuntime implements StudioRuntime {
       return { ...this.catalogCache, video_specs: BUILTIN_VIDEO_SPECS }
     }
     try {
-      const resp = await fetch(`${baseUrl}/api/pricing`, { credentials: 'omit', headers: { Accept: 'application/json' } })
+      let resp: Response | null = null
+      if (baseUrl === DEFAULT_BASE_URL) {
+        try {
+          const proxyResp = await fetch('/api/klong-pricing', { credentials: 'omit', headers: { Accept: 'application/json' } })
+          if (proxyResp.ok && (proxyResp.headers.get('Content-Type') || '').toLowerCase().includes('json')) {
+            resp = proxyResp
+          }
+        } catch {}
+      }
+      if (!resp) {
+        resp = await fetch(`${baseUrl}/api/pricing`, { credentials: 'omit', headers: { Accept: 'application/json' } })
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
       const raw = await resp.json()
       const groups: Record<string, string> = {}
@@ -1028,10 +1034,44 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async settingsSnapshot() {
-    const stored = await this.db.getAll('connections') as StoredConnection[]
-    const connections = stored
+    const stored = (await this.db.getAll('connections') as StoredConnection[])
       .sort((left, right) => left.created_at.localeCompare(right.created_at))
-      .map((connection) => this.connectionPublic(connection))
+
+    const usedNames = new Set<string>(
+      stored
+        .map((c) => String(c.name || '').trim())
+        .filter((n) => n && !/^(默认密钥|默认连接|密钥\s*\d+)$/.test(n)),
+    )
+    for (const rec of stored) {
+      const allIds = [...(rec.all_models || []), ...(rec.models || []), ...(rec.video_models || []), ...(rec.chat_models || [])]
+      if (!allIds.length) continue
+      const inferred = rec.detected_groups?.length ? rec.detected_groups : inferDetectedGroups(allIds)
+      let dirty = false
+      if (inferred.length && !(rec.detected_groups?.length)) {
+        rec.detected_groups = inferred
+        dirty = true
+      }
+      const trimmedName = String(rec.name || '').trim()
+      if (inferred[0] && /^(默认密钥|默认连接|密钥\s*\d+)$/.test(trimmedName)) {
+        const baseGroup = inferred[0]
+        let candidate = baseGroup
+        let seq = 2
+        while (usedNames.has(candidate)) {
+          candidate = `${baseGroup} ${seq}`
+          seq += 1
+        }
+        rec.name = candidate
+        usedNames.add(candidate)
+        dirty = true
+      } else if (trimmedName) {
+        usedNames.add(trimmedName)
+      }
+      if (dirty) {
+        await this.db.put('connections', rec)
+      }
+    }
+
+    const connections = stored.map((connection) => this.connectionPublic(connection))
     let activeId = String(await this.db.get('settings', 'active-connection-id') || '')
     const savedAutoRoute = await this.db.get('settings', 'auto-route-groups')
     const autoRoute = savedAutoRoute === undefined ? true : Boolean(savedAutoRoute)
@@ -1184,7 +1224,7 @@ class BrowserRuntime implements StudioRuntime {
       video_models: bundle.video_models,
       chat_models: bundle.chat_models,
       all_models: bundle.all_models,
-      detected_groups: [],
+      detected_groups: bundle.detected_groups,
       model_count: bundle.image_models.length,
       total_model_count: bundle.all_models.length,
     }
@@ -2057,6 +2097,62 @@ class BrowserRuntime implements StudioRuntime {
     }
   }
 
+  private browserSetupPrompts(): Record<string, string> {
+    const baseCmd = (
+      '请帮我在本机启动「小恐龙工作台 (Klong Studio)」桌面联动版，并自动挂载生图与视频 Skill：\n'
+      + '1. 若本机尚未拉取仓库，请克隆 `https://github.com/yukkcat/klong-studio.git`，并将 `skills/klong-image` 软链接到全局技能目录（`~/.codex/skills/klong-image`、`~/.claude/skills/klong-image`、`~/.gemini/antigravity/skills/klong-image`）。\n'
+      + '2. 在后台启动本地桥接服务：`python3 skills/klong-image/scripts/prompt_studio.py`（默认监听 `http://127.0.0.1:8765`），即可在工作台内直接切换调用本机 Codex / Claude Code / Antigravity。'
+    )
+    return {
+      all: baseCmd,
+      agy: baseCmd,
+      codex: baseCmd,
+      claude: baseCmd,
+    }
+  }
+
+  private browserAgentRuntimes() {
+    const prompts = this.browserSetupPrompts()
+    const cloudNote = '云端多用户版出于安全隔离无法跨网调用你电脑上的本地命令行程序；在自己电脑启动本地版即可直接联动。'
+    return [
+      {
+        id: 'api',
+        name: '小恐龙 Agent',
+        badge: '云端内置',
+        available: true,
+        description: '直连对话模型，支持深度思考、网页读取、词库检索与生图/视频工具调度',
+        ai_setup_prompt: prompts.all,
+      },
+      {
+        id: 'agy',
+        name: 'Antigravity',
+        badge: '本地版专属',
+        available: false,
+        description: '在个人电脑启动本地版后可直连本机 Antigravity CLI',
+        desktop_note: cloudNote,
+        ai_setup_prompt: prompts.agy,
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        badge: '本地版专属',
+        available: false,
+        description: '在个人电脑启动本地版后可直连本机 Codex CLI 与 CC Switch',
+        desktop_note: cloudNote,
+        ai_setup_prompt: prompts.codex,
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        badge: '本地版专属',
+        available: false,
+        description: '在个人电脑启动本地版后可直连本机 Claude Code / Claude Desktop',
+        desktop_note: cloudNote,
+        ai_setup_prompt: prompts.claude,
+      },
+    ]
+  }
+
   private async agentSessions() {
     const sessions = await this.db.getAll('agent_sessions') as Array<Record<string, any>>
     sessions.sort((a, b) => String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at)))
@@ -2071,9 +2167,8 @@ class BrowserRuntime implements StudioRuntime {
         updated_at: s.updated_at || '',
         message_count: (s.messages || []).length,
       })),
-      runtimes: [
-        { id: 'api', name: '小恐龙 Agent', available: true, description: '直连对话模型，支持流式思考、生图与视频工具调度' },
-      ],
+      runtimes: this.browserAgentRuntimes(),
+      setup_prompts: this.browserSetupPrompts(),
     }
   }
 
@@ -2185,13 +2280,42 @@ class BrowserRuntime implements StudioRuntime {
     await this.db.put('agent_sessions', session)
     const controller = new AbortController()
     this.agentAborters.set(sid, controller)
-    void this.runBrowserAgentTurn(sid, assistantId, model, payload.connection_id, controller, Boolean(payload.auto_approve)).finally(() => {
+    void this.runBrowserAgentTurn(sid, assistantId, model, payload.connection_id, controller, Boolean(payload.auto_approve), {
+      reasoningEffort: String(payload.reasoning_effort || 'auto'),
+      preferredImageModel: String(payload.preferred_image_model || ''),
+      preferredImageConn: String(payload.preferred_image_connection_id || ''),
+      preferredVideoModel: String(payload.preferred_video_model || ''),
+      preferredVideoConn: String(payload.preferred_video_connection_id || ''),
+    }).finally(() => {
       if (this.agentAborters.get(sid) === controller) this.agentAborters.delete(sid)
     })
     return session
   }
 
-  private async runBrowserAgentTurn(sessionId: string, assistantId: string, model: string, connectionId: unknown, controller: AbortController, initialAutoApprove = false) {
+  private async blobToDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(reader.error || new Error('读取图片失败'))
+      reader.readAsDataURL(blob)
+    })
+  }
+
+  private async runBrowserAgentTurn(
+    sessionId: string,
+    assistantId: string,
+    model: string,
+    connectionId: unknown,
+    controller: AbortController,
+    initialAutoApprove = false,
+    extra: {
+      reasoningEffort?: string
+      preferredImageModel?: string
+      preferredImageConn?: string
+      preferredVideoModel?: string
+      preferredVideoConn?: string
+    } = {},
+  ) {
     const updateLive = async (patch: Record<string, any>) => {
       const s = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
       if (!s) return
@@ -2205,10 +2329,11 @@ class BrowserRuntime implements StudioRuntime {
       const { connection, apiKey } = await this.resolveConnection(connectionId, model)
       const session = await this.db.get('agent_sessions', sessionId) as Record<string, any>
       const snap = await this.settingsSnapshot()
-      const preferredImg = (snap.keyring?.image_models || []).find((m: string) => ['gpt-image-2.5', 'gpt-image-2', 'seedream-5.5', 'nano-banana-pro'].includes(m))
+      const preferredImg = extra.preferredImageModel
+        || (snap.keyring?.image_models || []).find((m: string) => ['gpt-image-2.6', 'gpt-image-2.5', 'gpt-image-2', 'seedream-5.5', 'nano-banana-pro'].includes(m))
         || snap.keyring?.image_models?.[0]
-        || 'gpt-image-2'
-      const preferredVid = snap.keyring?.video_models?.[0] || 'seedance2.5'
+        || 'gpt-image-2.6'
+      const preferredVid = extra.preferredVideoModel || snap.keyring?.video_models?.[0] || 'seedance2.5'
       const tools = [
         {
           type: 'function',
@@ -2258,10 +2383,30 @@ class BrowserRuntime implements StudioRuntime {
           },
         },
       ]
-      const historyMsgs = (session.messages || [])
-        .filter((m: any) => m.id !== assistantId && String(m.content || '').trim() && !m.is_error)
+      const rawHistory = (session.messages || [])
+        .filter((m: any) => m.id !== assistantId && (String(m.content || '').trim() || (Array.isArray(m.asset_ids) && m.asset_ids.length)) && !m.is_error)
         .slice(-14)
-        .map((m: any) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') }))
+      const historyMsgs: Array<Record<string, any>> = []
+      for (const m of rawHistory) {
+        if (m.role === 'user' && Array.isArray(m.asset_ids) && m.asset_ids.length) {
+          const parts: Array<Record<string, any>> = []
+          if (String(m.content || '').trim()) parts.push({ type: 'text', text: String(m.content) })
+          for (const aid of m.asset_ids.slice(0, 4)) {
+            const imgRec = await this.db.get('images', String(aid)) as StoredImage | undefined
+            if (imgRec?.blob) {
+              try {
+                const durl = await this.blobToDataUrl(imgRec.blob)
+                if (durl.startsWith('data:image/')) {
+                  parts.push({ type: 'image_url', image_url: { url: durl } })
+                }
+              } catch {}
+            }
+          }
+          historyMsgs.push({ role: 'user', content: parts.length > 1 ? parts : String(m.content || '') })
+        } else {
+          historyMsgs.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') })
+        }
+      }
       const messages: Array<Record<string, any>> = [
         { role: 'system', content: '你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作助手，可自然解答问题，并在用户需要时调用 generate_image 出图、调用 generate_video 出视频。回复简洁清晰。' },
         ...historyMsgs,
@@ -2271,11 +2416,14 @@ class BrowserRuntime implements StudioRuntime {
       let accumulatedText = ''
       let accumulatedThinking = ''
 
+      const effort = String(extra.reasoningEffort || 'auto').toLowerCase()
       for (let step = 0; step < 3; step += 1) {
+        const reqBody: Record<string, any> = { model, messages, tools, stream: true }
+        if (effort && effort !== 'auto') reqBody.reasoning_effort = effort
         const res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
-          body: JSON.stringify({ model, messages, tools, stream: true }),
+          body: JSON.stringify(reqBody),
           credentials: 'omit',
           signal: controller.signal,
         })
@@ -2411,11 +2559,26 @@ class BrowserRuntime implements StudioRuntime {
               .map((it) => ({ id: it.id, title: it.title, category: it.category || '', prompt: String(it.prompt || '').slice(0, 1500) }))
             out = { ok: true, keyword: kw, count: matched.length, prompts: matched }
           } else if (fnName === 'generate_image' && args.prompt) {
-            const job = await this.createJob({ media_type: 'image', model: args.model || preferredImg, prompt: args.prompt, count: args.count || 1, concurrency: 1 })
+            const job = await this.createJob({
+              media_type: 'image',
+              ...(extra.preferredImageConn ? { connection_id: extra.preferredImageConn } : {}),
+              model: args.model || preferredImg,
+              prompt: args.prompt,
+              count: args.count || 1,
+              concurrency: 1,
+            })
             createdJobs.push({ id: job.id, media_type: 'image', model: job.model, prompt: args.prompt })
             out = { ok: true, job_id: job.id, model: job.model, status: job.status }
           } else if (fnName === 'generate_video' && args.prompt) {
-            const job = await this.createJob({ media_type: 'video', model: args.model || preferredVid, prompt: args.prompt, seconds: args.seconds || 5, resolution: args.resolution || '720p', aspect_ratio: args.aspect_ratio || '16:9' })
+            const job = await this.createJob({
+              media_type: 'video',
+              ...(extra.preferredVideoConn ? { connection_id: extra.preferredVideoConn } : {}),
+              model: args.model || preferredVid,
+              prompt: args.prompt,
+              seconds: args.seconds || 5,
+              resolution: args.resolution || '720p',
+              aspect_ratio: args.aspect_ratio || '16:9',
+            })
             createdJobs.push({ id: job.id, media_type: 'video', model: job.model, prompt: args.prompt })
             out = { ok: true, job_id: job.id, model: job.model, status: job.status }
           }

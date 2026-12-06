@@ -869,6 +869,22 @@ a {
   font-weight: 550;
 }
 
+.ka-github-link {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--st-text-3);
+  transition: color 0.15s, background 0.15s;
+  flex-shrink: 0;
+}
+.ka-github-link:hover {
+  color: var(--st-text);
+  background: var(--st-muted);
+}
+
 .ka-nav-center {
   display: flex;
   align-items: center;

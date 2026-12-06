@@ -234,6 +234,82 @@ export function videoModelSpec(value: unknown): VideoModelSpec {
   }
 }
 
+export function fallbackModelGroups(value: unknown): string[] {
+  const model = String(value || '').trim().toLocaleLowerCase()
+  if (!model) return []
+  if (model.startsWith('gpt-image-') && !model.includes('-codex')) {
+    if (model.endsWith('-open')) return ['gpt-image 官转', 'gpt-image']
+    return ['gpt-image']
+  }
+  if (model.startsWith('seedream-') || model.startsWith('grok-imagine-image') || model.startsWith('nano-banana') || model.startsWith('nana-banana') || model.startsWith('gemini-nano-banana')) {
+    return ['画图分组']
+  }
+  if (model.startsWith('gemini-') && model.includes('image')) {
+    return ['香蕉分组', '香蕉2大甩卖']
+  }
+  if (model in BUILTIN_VIDEO_SPECS || ['seedance', 'grok-imagine-video', 'wan-', 'magi', 'minimax-h', 'muse-video', 'sora', 'veo', 'kling', 'vidu'].some((p) => model.startsWith(p))) {
+    return ['视频分组']
+  }
+  if (model.startsWith('gpt-6') || model.startsWith('gpt-5')) {
+    return ['codex-pro-max', 'codex-pro']
+  }
+  if (model.startsWith('claude-')) {
+    return ['cc max', 'kiro']
+  }
+  if (model.startsWith('gemini-')) {
+    return ['gemini']
+  }
+  return []
+}
+
+export function inferDetectedGroups(rawModels: string[]): string[] {
+  const groupVotes = new Map<string, number>()
+  const groupTotals = new Map<string, number>()
+
+  for (const entry of dynamicCatalog.values()) {
+    for (const g of entry.groups || []) {
+      groupTotals.set(g, (groupTotals.get(g) || 0) + 1)
+    }
+  }
+
+  const seen = new Set<string>()
+  const validModels: string[] = []
+  for (const raw of rawModels) {
+    const model = String(raw || '').trim()
+    if (!model || seen.has(model)) continue
+    seen.add(model)
+    validModels.push(model)
+    const hit = dynamicCatalog.get(model.toLocaleLowerCase())
+    const groups = hit?.groups?.length ? hit.groups : fallbackModelGroups(model)
+    for (const g of groups) {
+      groupVotes.set(g, (groupVotes.get(g) || 0) + 1)
+    }
+  }
+
+  const scored: Array<{ coverage: number; hits: number; name: string }> = []
+  for (const [name, hits] of groupVotes.entries()) {
+    const total = Math.max(1, groupTotals.get(name) || validModels.length || 1)
+    const coverage = hits / total
+    if (coverage >= 0.45 || (hits >= 2 && hits >= validModels.length * 0.5) || (!groupTotals.has(name) && hits >= Math.max(1, Math.ceil(validModels.length * 0.5)))) {
+      scored.push({ coverage, hits, name })
+    }
+  }
+  scored.sort((a, b) => (b.coverage - a.coverage) || (b.hits - a.hits) || a.name.localeCompare(b.name, 'zh-CN'))
+  const detected = scored.slice(0, 4).map((s) => s.name)
+  if (!detected.length && groupVotes.size) {
+    let bestName = ''
+    let bestHits = -1
+    for (const [name, hits] of groupVotes.entries()) {
+      if (hits > bestHits) {
+        bestHits = hits
+        bestName = name
+      }
+    }
+    if (bestName) detected.push(bestName)
+  }
+  return detected
+}
+
 export function partitionModels(items: unknown[]) {
   const image_models: string[] = []
   const video_models: string[] = []
@@ -251,7 +327,8 @@ export function partitionModels(items: unknown[]) {
     else if (kind === 'video') video_models.push(model)
     else chat_models.push(model)
   }
-  return { all_models, image_models, video_models, chat_models }
+  const detected_groups = inferDetectedGroups(all_models)
+  return { all_models, image_models, video_models, chat_models, detected_groups }
 }
 
 export function imageModelIds(items: unknown[]): string[] {

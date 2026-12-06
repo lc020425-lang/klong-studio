@@ -7,7 +7,8 @@ description: Launch Klong Studio (小恐龙工作台), deploy it via Docker/1Pan
 
 仓库地址：<https://github.com/yukkcat/klong-studio>  
 在线工作台：<https://studio.klong.lat>  
-接口文档：<https://docs.klong.lat>
+接口文档：<https://docs.klong.lat>  
+模型参数速查：[references/models.md](references/models.md)
 
 > **安全准则**：严禁将真实 API Key 写入提示词正文、源码或 Git 提交记录。命令行脚本（`generate.py`、`generate_video.py`）与本地工作台（`prompt_studio.py`）自动共享 `~/.klong-image/settings.json` 中的已配置密钥与默认输出目录，也支持通过环境变量 `KLONG_API_KEY` 与 `KLONG_BASE_URL` 注入。
 

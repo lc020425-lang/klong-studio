@@ -30,6 +30,16 @@
           <span>v{{ appVersion }}</span>
           <span v-if="updateAvailable" class="ka-ver-badge">可更新</span>
         </button>
+        <a
+          class="ka-github-link"
+          href="https://github.com/yukkcat/klong-studio"
+          target="_blank"
+          rel="noreferrer"
+          title="GitHub 开源仓库 (yukkcat/klong-studio)"
+          aria-label="GitHub 开源仓库"
+        >
+          <Icon icon="lucide:github" width="15" height="15" />
+        </a>
       </div>
 
       <!-- Center Capsule Switcher (Screenshot 2 Stadium Track + Spring Glider, No "工作台", No Counts) -->
@@ -56,14 +66,13 @@
         </button>
 
         <button
-          v-if="runtimeMode === 'local'"
           type="button"
           class="ka-nav-link"
-          title="本地智能体连接与一键复制 AI 配置文案"
+          :title="runtimeMode === 'local' ? '本地智能体连接与一键复制 AI 配置文案' : '了解本机 CLI 联动与一键挂载 Skill'"
           @click="openAgentSetupModal(activeView === 'agent' && agentEngine !== 'api' ? agentEngine : 'all')"
         >
           <Icon icon="lucide:wand-sparkles" width="13.5" height="13.5" />
-          <span>AI 配置</span>
+          <span>{{ runtimeMode === 'local' ? 'AI 配置' : '本地联动' }}</span>
         </button>
 
         <a
@@ -532,7 +541,6 @@
                 <div class="ka-composer-bottom">
                   <div class="ka-composer-pills">
                     <CustomSelect
-                      v-if="runtimeMode === 'local'"
                       :model-value="agentEngine"
                       :options="agentEngineSelectOptions"
                       variant="pill"
@@ -1648,7 +1656,11 @@
                 </button>
               </div>
               <p class="ka-ai-setup-desc">
-                无需手动敲命令或找目录——把下方指令直接粘贴发给 Antigravity、Codex 或 Claude Code 对话框，AI 会自动帮你装好桥接器并挂载小恐龙生图与视频 Skill。
+                {{
+                  runtimeMode === 'browser'
+                    ? '当前为云端多用户网页版，已内置「小恐龙 Agent」（配置含对话模型的分组密钥即可对话与调度生图/视频）。如需连接你个人电脑上的 Codex、Claude Code 或 Antigravity，请将下方文案粘贴发给本地 AI 助手即可一键拉起桌面版：'
+                    : '无需手动敲命令或找目录——把下方指令直接粘贴发给 Antigravity、Codex 或 Claude Code 对话框，AI 会自动帮你装好桥接器并挂载小恐龙生图与视频 Skill。'
+                }}
               </p>
               <pre class="ka-ai-setup-pre">{{ currentSetupPromptText }}</pre>
             </div>
@@ -1703,7 +1715,7 @@
                 {{ selectedSetupRuntime.desktop_note }}
               </div>
 
-              <div class="ka-field">
+              <div v-if="runtimeMode === 'local'" class="ka-field">
                 <label class="ka-label">
                   <span>自定义可执行文件路径</span>
                   <small style="font-weight: 400; color: var(--st-text-3)">可选，安装在非标准目录时填写</small>
@@ -1718,7 +1730,7 @@
 
             <div class="ka-modal-foot" style="justify-content: flex-end; flex-wrap: wrap">
               <button type="button" class="ka-btn" :disabled="probingCliRuntimes || installingCliRuntime" @click="agentSetupOpen = false">关闭</button>
-              <template v-if="agentSetupTab === 'all'">
+              <template v-if="runtimeMode === 'local' && agentSetupTab === 'all'">
                 <button
                   type="button"
                   class="ka-btn primary"
@@ -1729,7 +1741,7 @@
                   <span>{{ probingCliRuntimes ? '正在检测…' : '重新检测全部智能体' }}</span>
                 </button>
               </template>
-              <template v-else-if="selectedSetupRuntime">
+              <template v-else-if="runtimeMode === 'local' && selectedSetupRuntime">
                 <button
                   type="submit"
                   class="ka-btn"
@@ -3529,8 +3541,22 @@ async function saveConnection() {
       testedDetectedGroups.value = Array.from(new Set((result.detected_groups || []).map(String).filter(Boolean)))
     }
 
+    const autoGroupName = (() => {
+      const base = testedDetectedGroups.value[0]
+      if (!base) return ''
+      const otherNames = new Set(
+        connections.value
+          .filter((c) => c.id !== editingConnectionId.value)
+          .map((c) => String(c.name || '').trim()),
+      )
+      if (!otherNames.has(base)) return base
+      let seq = 2
+      while (otherNames.has(`${base} ${seq}`)) seq += 1
+      return `${base} ${seq}`
+    })()
+
     const finalName = connectionForm.name.trim()
-      || testedDetectedGroups.value[0]
+      || autoGroupName
       || (connections.value.length ? `密钥 ${connections.value.length + 1}` : '默认密钥')
     const finalDefaultModel = testedModels.value[0]
       || testedVideoModels.value[0]

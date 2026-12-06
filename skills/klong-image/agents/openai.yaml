@@ -1,4 +1,4 @@
 interface:
-  display_name: "小恐龙生图"
-  short_description: "浏览提示词，并通过小恐龙 API 生成、编辑和管理图片"
-  default_prompt: "使用 $klong-image 打开本地图像工作台并帮我生成一张图片。"
+  display_name: "小恐龙工作台 (Klong Studio)"
+  short_description: "启动小恐龙工作台或一键部署，调用小恐龙 API 生成精修图片（含 GIF/SVG/蒙版）与 11 款模型视频"
+  default_prompt: "使用 $klong-image 打开本地小恐龙工作台，或帮我调用小恐龙 API 生成图片与视频。"

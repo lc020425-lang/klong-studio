@@ -175,6 +175,9 @@
                 </div>
               </template>
               <template v-else>
+                <p style="margin: 2px 0 8px; font-size: 12px; line-height: 1.55; color: var(--st-text-3)">
+                  零服务端落盘：API 密钥（浏览器不可导出 AES-GCM 256 位加密）、生成图片/视频与对话记录均保存在当前浏览器的本地 IndexedDB 中，多用户完全物理隔离、不占服务器磁盘。更换设备或清理浏览器数据前请先在「作品归档」打包下载重要作品。
+                </p>
                 <div style="display: flex; gap: 8px; margin-top: 4px">
                   <button v-if="!storageStatus.browser_persisted" type="button" class="ka-btn" :disabled="storageBusy" @click="$emit('persist-browser')">申请持久化</button>
                   <button type="button" class="ka-btn danger" :disabled="storageBusy" @click="$emit('clear-browser')">清空作品</button>

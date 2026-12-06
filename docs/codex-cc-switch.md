@@ -2,7 +2,7 @@
 
 本教程适合不熟悉 Codex 配置文件的 Windows 用户。通过 CC Switch 添加小恐龙 API 供应商后，即可让 Codex 的对话与代码任务使用小恐龙 API。
 
-> 本页配置的是 Codex 主模型。需要在 Codex 中生成图片时，还需安装 [`klong-image`](../skills/klong-image) Skill。
+> 本页配置的是 Codex 主模型。需要在 Codex 中生成图片或视频时，还需安装 [`klong-image`](../skills/klong-image) Skill。
 
 ## 准备工作
 
@@ -83,18 +83,18 @@ Windows 用户通常选择 Windows 安装包。安装完成后启动 CC Switch�
 
 完全退出并重新打开 Codex，使新配置生效。现在可以在 Codex 中发起一个简单任务，确认模型能够正常回复。
 
-## 安装图片生成 Skill
+## 安装图像与视频生成 Skill
 
-CC Switch 配置只负责 Codex 主模型。如果还要让 Codex 调用小恐龙图片模型，请把下面这句话发送给 Codex：
+CC Switch 配置只负责 Codex 主模型。如果还要让 Codex 调用小恐龙图像与视频模型，请把下面这句话发送给 Codex：
 
 ```text
 请从 https://github.com/yukkcat/klong-studio/tree/main/skills/klong-image 安装这个 Skill。
 ```
 
-安装后按照项目首页配置 `KLONG_API_KEY`，然后可以直接输入：
+安装后按照项目首页配置 `KLONG_API_KEY`（或在本地工作台中保存连接），即可直接输入：
 
 ```text
-使用 $klong-image，通过 gpt-image-2 生成一张白底产品图，保存到 outputs/product.png。
+使用 $klong-image，通过 gpt-image-2.6 生成一张白底产品图，保存到 outputs/product.png。
 ```
 
 ## 常见问题

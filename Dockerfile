@@ -13,12 +13,23 @@ RUN printf 'server {\n\
     root /usr/share/nginx/html;\n\
     index index.html;\n\
 \n\
+    resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;\n\
+\n\
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;\n\
     add_header X-Content-Type-Options "nosniff" always;\n\
     add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;\n\
 \n\
     gzip on;\n\
     gzip_types text/plain text/css application/json application/javascript image/svg+xml;\n\
+\n\
+    location = /api/klong-pricing {\n\
+        proxy_pass https://api.klong.lat/api/pricing;\n\
+        proxy_ssl_server_name on;\n\
+        proxy_set_header Host api.klong.lat;\n\
+        proxy_set_header Accept "application/json";\n\
+        proxy_hide_header Set-Cookie;\n\
+        proxy_read_timeout 20s;\n\
+    }\n\
 \n\
     location /assets/ {\n\
         expires 30d;\n\
