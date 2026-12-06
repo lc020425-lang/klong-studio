@@ -1,33 +1,261 @@
 export type ImageModelProtocol = 'openai' | 'gemini'
-export type ImageQuality = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type ImageQuality = 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type ModelKind = 'image' | 'video' | 'chat'
+
+export type VideoModelSpec = {
+  label: string
+  resolutions: string[]
+  ratios: string[]
+  min_seconds: number
+  max_seconds: number
+  default_seconds: number
+  modes: string[]
+  supports_reference_images: boolean
+  supports_last_frame?: boolean
+}
+
+export type CatalogModelEntry = {
+  id: string
+  kind: ModelKind
+  protocol: string
+  groups: string[]
+  endpoints: string[]
+  tags: string[]
+  description: string
+  video_spec?: VideoModelSpec
+}
 
 const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,119}$/
 const QUALITY_OPTIONS: Readonly<Record<string, readonly ImageQuality[]>> = {
-  'gpt-image-2-high': ['medium', 'high'],
-  'gpt-image-2.5-flare': ['low', 'medium', 'high', 'xhigh', 'max'],
-  'gpt-image-2.5-sunburst': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2': ['auto', 'low', 'medium', 'high'],
+  'gpt-image-2-1k': ['auto', 'low', 'medium', 'high'],
+  'gpt-image-2-exact': ['auto', 'low', 'medium', 'high'],
+  'gpt-image-2-high': ['auto', 'medium', 'high'],
+  'gpt-image-2.5': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.5-1k': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.5-exact': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.5-flare': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.5-sunburst': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.5-flare-open': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.5-sunburst-open': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6-1k': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6-exact': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6-flare': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6-sunburst': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6-flare-open': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-image-2.6-sunburst-open': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'seedream-5.5': ['auto', 'high'],
+  'seedream-5.5-b': ['auto', 'high'],
+  'seedream-5.0-pro': ['auto', 'high'],
+}
+
+export const BUILTIN_VIDEO_SPECS: Record<string, VideoModelSpec> = {
+  'seedance2.5': {
+    label: 'Seedance 2.5',
+    resolutions: ['480p', '720p', '1080p', '4k'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 30,
+    default_seconds: 5,
+    modes: ['generate', 'edit', 'extend'],
+    supports_reference_images: true,
+  },
+  'seedance2.5-flash': {
+    label: 'Seedance 2.5 Flash',
+    resolutions: ['480p', '720p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 30,
+    default_seconds: 5,
+    modes: ['generate', 'edit', 'extend'],
+    supports_reference_images: true,
+  },
+  'seedance2.5-flash-fixed': {
+    label: 'Seedance 2.5 Flash Fixed',
+    resolutions: ['720p'],
+    ratios: ['16:9', '9:16', '4:3', '3:4', '1:1'],
+    min_seconds: 4,
+    max_seconds: 30,
+    default_seconds: 5,
+    modes: ['generate', 'edit', 'extend'],
+    supports_reference_images: true,
+    supports_last_frame: true,
+  },
+  'seedance2.0': {
+    label: 'Seedance 2.0',
+    resolutions: ['480p', '720p', '1080p', '4k'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 15,
+    default_seconds: 5,
+    modes: ['generate', 'edit', 'extend'],
+    supports_reference_images: true,
+    supports_last_frame: true,
+  },
+  'seedance2.0-fast': {
+    label: 'Seedance 2.0 Fast',
+    resolutions: ['480p', '720p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 15,
+    default_seconds: 5,
+    modes: ['generate', 'edit', 'extend'],
+    supports_reference_images: true,
+  },
+  'seedance2.0-mini': {
+    label: 'Seedance 2.0 Mini',
+    resolutions: ['480p', '720p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 15,
+    default_seconds: 5,
+    modes: ['generate', 'edit', 'extend'],
+    supports_reference_images: true,
+  },
+  'grok-imagine-video-1.5': {
+    label: 'Grok Imagine Video 1.5',
+    resolutions: ['480p', '720p', '1080p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '3:2', '2:3'],
+    min_seconds: 1,
+    max_seconds: 15,
+    default_seconds: 6,
+    modes: ['generate'],
+    supports_reference_images: true,
+    supports_last_frame: true,
+  },
+  'wan-3.0': {
+    label: 'Wan 3.0',
+    resolutions: ['480p', '720p', '1080p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 2,
+    max_seconds: 30,
+    default_seconds: 5,
+    modes: ['generate'],
+    supports_reference_images: true,
+  },
+  'magi2': {
+    label: 'MAGI-2',
+    resolutions: ['1080p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 30,
+    default_seconds: 5,
+    modes: ['generate'],
+    supports_reference_images: true,
+  },
+  'minimax-h3': {
+    label: 'MiniMax H3',
+    resolutions: ['480p', '768p', '1088p', '1440p'],
+    ratios: ['16:9', '9:16'],
+    min_seconds: 3,
+    max_seconds: 15,
+    default_seconds: 5,
+    modes: ['generate'],
+    supports_reference_images: true,
+  },
+  'muse-video': {
+    label: 'Muse Video',
+    resolutions: ['720p', '1080p'],
+    ratios: ['16:9', '9:16'],
+    min_seconds: 4,
+    max_seconds: 10,
+    default_seconds: 6,
+    modes: ['generate'],
+    supports_reference_images: true,
+  },
+}
+
+const dynamicCatalog = new Map<string, CatalogModelEntry>()
+
+export function updateDynamicModelCatalog(entries: CatalogModelEntry[]) {
+  dynamicCatalog.clear()
+  for (const entry of entries) {
+    if (entry?.id) dynamicCatalog.set(entry.id.toLocaleLowerCase(), entry)
+  }
+}
+
+export function getCatalogModel(value: unknown): CatalogModelEntry | undefined {
+  const key = String(value || '').trim().toLocaleLowerCase()
+  return key ? dynamicCatalog.get(key) : undefined
+}
+
+export function classifyModelKind(value: unknown): ModelKind | null {
+  const model = String(value || '').trim().toLocaleLowerCase()
+  if (!MODEL_ID_PATTERN.test(model)) return null
+  if (model.startsWith('gpt-') && !model.startsWith('gpt-image-')) return 'chat'
+  const catalogHit = dynamicCatalog.get(model)
+  if (catalogHit) return catalogHit.kind
+  if (model in BUILTIN_VIDEO_SPECS || ['seedance', 'grok-imagine-video', 'wan-', 'magi', 'minimax-h', 'muse-video', 'sora', 'veo', 'kling', 'vidu'].some((p) => model.startsWith(p))) {
+    return 'video'
+  }
+  if (model.startsWith('gpt-image-') && !model.includes('-codex')) return 'image'
+  if (model.startsWith('nano-banana') || model.startsWith('nana-banana') || model.startsWith('seedream') || model.startsWith('grok-imagine-image')) return 'image'
+  if (model.startsWith('gemini-') && (model.includes('image') || model.includes('banana'))) return 'image'
+  return 'chat'
 }
 
 export function imageModelProtocol(value: unknown): ImageModelProtocol | null {
   const model = String(value || '').trim().toLocaleLowerCase()
   if (!MODEL_ID_PATTERN.test(model)) return null
+  const catalogHit = dynamicCatalog.get(model)
+  if (catalogHit && catalogHit.kind === 'image') {
+    if (model.includes('banana') || String(catalogHit.description || '').toLowerCase().includes('仅支持 openai')) {
+      return 'openai'
+    }
+    return catalogHit.protocol === 'gemini' ? 'gemini' : 'openai'
+  }
   if (model.startsWith('gpt-image-') && !model.includes('-codex')) return 'openai'
-  if (model.startsWith('nano-banana')) return 'openai'
+  if (model.startsWith('nano-banana') || model.startsWith('nana-banana') || model.startsWith('seedream') || model.startsWith('grok-imagine-image')) return 'openai'
+  if (model.startsWith('gemini-') && model.includes('banana')) return 'openai'
   if (model.startsWith('gemini-') && model.includes('image')) return 'gemini'
   return null
 }
 
-export function imageModelIds(items: unknown[]): string[] {
-  const result: string[] = []
+export function videoModelSpec(value: unknown): VideoModelSpec {
+  const raw = String(value || '').trim()
+  const model = raw.toLocaleLowerCase()
+  const catalogHit = dynamicCatalog.get(model)
+  if (catalogHit?.video_spec) return catalogHit.video_spec
+  if (model in BUILTIN_VIDEO_SPECS) return BUILTIN_VIDEO_SPECS[model]
+  if (model.startsWith('seedance2.5')) return BUILTIN_VIDEO_SPECS['seedance2.5']
+  if (model.startsWith('seedance')) return BUILTIN_VIDEO_SPECS['seedance2.0']
+  if (model.startsWith('grok-imagine-video')) return BUILTIN_VIDEO_SPECS['grok-imagine-video-1.5']
+  if (model.startsWith('wan-')) return BUILTIN_VIDEO_SPECS['wan-3.0']
+  return {
+    label: raw || 'Video Model',
+    resolutions: ['480p', '720p', '1080p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
+    min_seconds: 4,
+    max_seconds: 15,
+    default_seconds: 5,
+    modes: ['generate'],
+    supports_reference_images: true,
+  }
+}
+
+export function partitionModels(items: unknown[]) {
+  const image_models: string[] = []
+  const video_models: string[] = []
+  const chat_models: string[] = []
+  const all_models: string[] = []
   const seen = new Set<string>()
   for (const item of items) {
     const model = String(typeof item === 'string' ? item : (item as Record<string, unknown> | null)?.id || '').trim()
-    if (model && !seen.has(model) && imageModelProtocol(model)) {
-      seen.add(model)
-      result.push(model)
-    }
+    if (!model || seen.has(model)) continue
+    const kind = classifyModelKind(model)
+    if (!kind) continue
+    seen.add(model)
+    all_models.push(model)
+    if (kind === 'image') image_models.push(model)
+    else if (kind === 'video') video_models.push(model)
+    else chat_models.push(model)
   }
-  return result
+  return { all_models, image_models, video_models, chat_models }
+}
+
+export function imageModelIds(items: unknown[]): string[] {
+  return partitionModels(items).image_models
 }
 
 export function isExactImageModel(value: unknown): boolean {
@@ -35,8 +263,19 @@ export function isExactImageModel(value: unknown): boolean {
   return model.startsWith('gpt-image-') && model.endsWith('-exact')
 }
 
+export function isGptImageModel(value: unknown): boolean {
+  const model = String(value || '').trim().toLocaleLowerCase()
+  return model.startsWith('gpt-image-') && !model.includes('-codex')
+}
+
+export function isGptImage26Model(value: unknown): boolean {
+  const model = String(value || '').trim().toLocaleLowerCase()
+  return model.startsWith('gpt-image-2.6') && !model.includes('-codex')
+}
+
 export function isNanoBananaModel(value: unknown): boolean {
-  return String(value || '').trim().toLocaleLowerCase().startsWith('nano-banana')
+  const model = String(value || '').trim().toLocaleLowerCase()
+  return model.startsWith('nano-banana') || model.startsWith('nana-banana') || model.startsWith('gemini-nano-banana')
 }
 
 export function normalizeNanoBananaSize(value: unknown): string {
@@ -51,7 +290,7 @@ export function normalizeNanoBananaSize(value: unknown): string {
     return `${ratio[1].replace(/^0+(?=\d)/, '')}:${ratio[2].replace(/^0+(?=\d)/, '')}`
   }
   const tier = size.match(/^([124])K$/i)
-  if (tier) return `${tier[1]}K`
+  if (tier) return `${tier[1].toUpperCase()}K`
   throw new Error('Nano Banana 尺寸必须是宽x高、宽:高或 1K/2K/4K')
 }
 

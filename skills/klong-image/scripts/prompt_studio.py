@@ -31,6 +31,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from agent_bridge import AgentManager
 from connection_store import (
     CACHE_DIR,
     DEFAULT_BASE_URL,
@@ -39,18 +40,22 @@ from connection_store import (
     SETTINGS_PATH,
     active_connection_id,
     environment_connection_available,
-    protect_windows_secret,
+    persistent_storage_supported,
+    protect_local_secret,
     resolve_output_directory,
-    unprotect_windows_secret,
+    unprotect_local_secret,
     validate_base_url,
 )
 from generation_manifest import record_generation_manifest
 from image_sizes import constrain_image_size
+from pricing_catalog import BUILTIN_VIDEO_SPECS, resolve_model_info, sync_pricing_catalog, video_model_spec
+from system_updater import current_version, fetch_latest_tag, perform_update
 
 GEMINI_BASE_SIZES = {
     "1:1": (1024, 1024), "2:3": (1024, 1536), "3:2": (1536, 1024),
     "3:4": (1024, 1365), "4:3": (1365, 1024), "5:4": (1152, 928), "4:5": (928, 1152),
     "9:16": (1080, 1920), "16:9": (1920, 1080), "21:9": (1584, 672),
+    "3:1": (1536, 512), "1:3": (512, 1536),
 }
 GEMINI_RATIOS = set(GEMINI_BASE_SIZES)
 GEMINI_IMAGE_SIZES = {"1K", "2K", "4K"}
@@ -66,17 +71,21 @@ for _ratio, (_width, _height) in GEMINI_BASE_SIZES.items():
 REGISTRY_MANIFEST_MAX_BYTES = 128 * 1024
 REGISTRY_PAYLOAD_MAX_BYTES = 8 * 1024 * 1024
 REGISTRY_TIMEOUT = 30
-MAX_INPUT_IMAGES = 5
+MAX_INPUT_IMAGES = 16
 MAX_INPUT_BYTES = 20 * 1024 * 1024
-MAX_BODY_BYTES = MAX_INPUT_IMAGES * (((MAX_INPUT_BYTES + 2) // 3) * 4) + 2 * 1024 * 1024
+MAX_BODY_BYTES = MAX_INPUT_IMAGES * (((MAX_INPUT_BYTES + 2) // 3) * 4) + 4 * 1024 * 1024
 MAX_PREVIEW_BYTES = 12 * 1024 * 1024
 MAX_GALLERY_BATCH = 10_000
 SOURCE_TIMEOUT = 12
 ASSET_DIR = Path(__file__).resolve().parent.parent / "assets" / "prompt-studio"
 GENERATE_SCRIPT = Path(__file__).resolve().parent / "generate.py"
+GENERATE_VIDEO_SCRIPT = Path(__file__).resolve().parent / "generate_video.py"
 CACHE_PATH = CACHE_DIR / "prompt-library.json"
+TOKEN_PATH = CACHE_DIR / "local-csrf.token"
 PREVIEW_CACHE_DIR = CACHE_DIR / "previews"
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"}
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov"}
+MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 # The registry is generated and validated by https://github.com/yukkcat/image-prompts.
 # Keep the source metadata here as a fallback for an empty/offline cache; a successful
 # registry sync replaces it with the metadata from manifest.json.
@@ -122,6 +131,23 @@ REGISTRY_SOURCE_FIELDS = {"id", "name", "homepage", "upstreamUrl", "count", "pat
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def load_or_create_studio_token() -> str:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        existing = TOKEN_PATH.read_text(encoding="utf-8").strip()
+        if len(existing) >= 24 and re.fullmatch(r"[A-Za-z0-9_-]+", existing):
+            return existing
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(24)
+    try:
+        TOKEN_PATH.write_text(token, encoding="utf-8")
+        os.chmod(TOKEN_PATH, 0o600)
+    except OSError:
+        pass
+    return token
 
 
 def clean(value: object) -> str:
@@ -393,7 +419,24 @@ def image_mime(payload: bytes, fallback: str = "") -> str:
         return "image/webp"
     if len(payload) >= 12 and payload[4:8] == b"ftyp" and payload[8:12] in {b"avif", b"avis"}:
         return "image/avif"
+    head = payload[:2048].lstrip()
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:].lstrip()
+    low_head = head.lower()
+    if low_head.startswith(b"<svg") or (low_head.startswith(b"<?xml") and b"<svg" in low_head):
+        return "image/svg+xml"
     return fallback if fallback.startswith("image/") else "application/octet-stream"
+
+
+def media_mime(payload: bytes, fallback: str = "") -> str:
+    img = image_mime(payload, fallback)
+    if img != "application/octet-stream":
+        return img
+    if len(payload) >= 12 and payload[4:8] == b"ftyp":
+        return "video/mp4"
+    if payload.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return fallback if fallback.startswith(("image/", "video/")) else "application/octet-stream"
 
 
 def registry_path(value: object) -> str:
@@ -1027,12 +1070,14 @@ class Settings:
         self._migrate_legacy()
 
     def _migrate_legacy(self) -> None:
+        self.data.setdefault("auto_route_groups", True)
         if isinstance(self.data.get("connections"), list):
             return
         legacy_fields = {
             "base_url",
             "default_model",
             "api_key_dpapi",
+            "api_key_keybox",
             "models",
             "models_synced_at",
         }
@@ -1048,7 +1093,9 @@ class Settings:
             }
             if self.data.get("api_key_dpapi"):
                 connection["api_key_dpapi"] = self.data["api_key_dpapi"]
-        self.data["schema_version"] = 2
+            if self.data.get("api_key_keybox"):
+                connection["api_key_keybox"] = self.data["api_key_keybox"]
+        self.data["schema_version"] = 3
         self.data["connections"] = [connection] if connection else []
         if connection:
             self.data["active_connection_id"] = (
@@ -1073,6 +1120,13 @@ class Settings:
                 self.data["output_dir"] = str(path.resolve())
             self.persist()
 
+    def set_keyring_options(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            if "auto_route_groups" in payload:
+                self.data["auto_route_groups"] = bool(payload.get("auto_route_groups"))
+            self.persist()
+        return self.snapshot()
+
     @staticmethod
     def _connection_id(value: object) -> str:
         connection_id = clean(value)
@@ -1088,12 +1142,12 @@ class Settings:
         return name
 
     @staticmethod
-    def _models(value: object) -> list[str]:
+    def _models(value: object, limit: int = 400) -> list[str]:
         if value is None:
             return []
         if not isinstance(value, list):
             raise ValueError("models must be an array")
-        return list(dict.fromkeys(clean(item) for item in value if clean(item)))[:300]
+        return list(dict.fromkeys(clean(item) for item in value if clean(item)))[:limit]
 
     def _stored_connections(self) -> list[dict[str, Any]]:
         connections = self.data.get("connections", [])
@@ -1115,6 +1169,11 @@ class Settings:
             "base_url": validate_base_url(os.environ.get("KLONG_BASE_URL") or DEFAULT_BASE_URL),
             "default_model": clean(os.environ.get("KLONG_DEFAULT_MODEL") or DEFAULT_MODEL)[:120],
             "models": self._models(self.data.get("environment_models", [])),
+            "video_models": self._models(self.data.get("environment_video_models", [])),
+            "chat_models": self._models(self.data.get("environment_chat_models", [])),
+            "all_models": self._models(self.data.get("environment_all_models", [])),
+            "detected_groups": self._models(self.data.get("environment_detected_groups", []), 20),
+            "m2a_protocol": False,
             "models_synced_at": clean(self.data.get("environment_models_synced_at")),
             "key_configured": bool(key),
             "key_source": "environment",
@@ -1128,27 +1187,44 @@ class Settings:
         session_key = self.session_api_keys.get(connection_id, "")
         if session_key:
             return session_key
-        encrypted = clean(connection.get("api_key_dpapi"))
-        if encrypted:
-            try:
-                return unprotect_windows_secret(encrypted).strip()
-            except (OSError, ValueError):
-                return ""
-        return ""
+        try:
+            return unprotect_local_secret(connection)
+        except (OSError, ValueError):
+            return ""
 
     def _stored_snapshot(self, connection: dict[str, Any]) -> dict[str, Any]:
         key = self._stored_api_key(connection)
+        persisted = bool(connection.get("api_key_dpapi") or connection.get("api_key_keybox"))
+        raw_models = self._models(connection.get("models", []))
+        raw_chat = self._models(connection.get("chat_models", []))
+        clean_image_models: list[str] = []
+        displaced_chat: list[str] = []
+        for m in raw_models:
+            mlow = m.lower()
+            if mlow.startswith("gpt-") and not mlow.startswith("gpt-image-"):
+                displaced_chat.append(m)
+            else:
+                clean_image_models.append(m)
+        if not clean_image_models and displaced_chat:
+            for m in displaced_chat:
+                if m not in raw_chat:
+                    raw_chat.append(m)
         return {
             "id": clean(connection.get("id")),
             "name": clean(connection.get("name")) or "未命名连接",
             "base_url": validate_base_url(connection.get("base_url") or DEFAULT_BASE_URL),
             "default_model": clean(connection.get("default_model") or DEFAULT_MODEL)[:120],
-            "models": self._models(connection.get("models", [])),
+            "models": clean_image_models,
+            "video_models": self._models(connection.get("video_models", [])),
+            "chat_models": raw_chat,
+            "all_models": self._models(connection.get("all_models", [])),
+            "detected_groups": self._models(connection.get("detected_groups", []), 20),
+            "m2a_protocol": bool(connection.get("m2a_protocol")),
             "models_synced_at": clean(connection.get("models_synced_at")),
             "key_configured": bool(key),
-            "key_source": "secure_storage" if connection.get("api_key_dpapi") and key else "session" if key else "none",
+            "key_source": "secure_storage" if persisted and key else "session" if key else "none",
             "key_hint": f"••••{key[-4:]}" if key else "",
-            "persistent_secret_storage": os.name == "nt",
+            "persistent_secret_storage": persistent_storage_supported(),
             "readonly": False,
         }
 
@@ -1164,6 +1240,8 @@ class Settings:
             connections.extend(self._stored_snapshot(item) for item in self._stored_connections())
             active_id = self._active_connection_id()
             active = next((item for item in connections if item["id"] == active_id), None)
+            auto_route = self.data.get("auto_route_groups", True) is not False
+
         fallback = {
             "id": "",
             "name": "未配置",
@@ -1172,18 +1250,56 @@ class Settings:
             "key_configured": False,
             "key_source": "none",
             "key_hint": "",
-            "persistent_secret_storage": os.name == "nt",
+            "persistent_secret_storage": persistent_storage_supported(),
             "models": [],
+            "video_models": [],
+            "chat_models": [],
+            "all_models": [],
+            "detected_groups": [],
+            "m2a_protocol": False,
             "models_synced_at": "",
             "readonly": False,
         }
         active = active or fallback
+
+        # Build keyring-wide aggregated model lists for ready connections
+        keyring_image_models: list[str] = []
+        keyring_video_models: list[str] = []
+        keyring_chat_models: list[str] = []
+        model_to_connection: dict[str, dict[str, str]] = {}
+        for conn in connections:
+            if not conn.get("key_configured"):
+                continue
+            for m in conn.get("models") or []:
+                if m not in keyring_image_models:
+                    keyring_image_models.append(m)
+                model_to_connection.setdefault(m, {"id": conn["id"], "name": conn["name"]})
+            for m in conn.get("video_models") or []:
+                if m not in keyring_video_models:
+                    keyring_video_models.append(m)
+                model_to_connection.setdefault(m, {"id": conn["id"], "name": conn["name"]})
+            for m in conn.get("chat_models") or []:
+                if m not in keyring_chat_models:
+                    keyring_chat_models.append(m)
+                model_to_connection.setdefault(m, {"id": conn["id"], "name": conn["name"]})
+
+        # Deprioritize web-free text-only models (e.g. gpt-6 without tool support) behind full agent models
+        keyring_chat_models.sort(key=lambda mid: (1 if mid.lower() == "gpt-6" else 0))
+
         return {
-            "schema_version": 2,
+            "schema_version": 3,
+            "auto_route_groups": auto_route,
+            "cli_agent_paths": self.cli_agent_paths(),
             "active_connection_id": active_id,
             "active_connection": active,
             "connections": connections,
-            # Compatibility fields for older Prompt Studio clients.
+            "keyring": {
+                "image_models": keyring_image_models,
+                "video_models": keyring_video_models,
+                "chat_models": keyring_chat_models,
+                "model_owners": model_to_connection,
+            },
+            # Compatibility fields
             "base_url": active["base_url"],
             "default_model": active["default_model"],
             "key_configured": active["key_configured"],
@@ -1201,22 +1317,59 @@ class Settings:
         if not default_model or len(default_model) > 120:
             raise ValueError("默认模型不能为空且不能超过 120 个字符")
         connection["default_model"] = default_model
-        if "models" in payload:
-            connection["models"] = self._models(payload.get("models"))
-        else:
-            connection["models"] = self._models(connection.get("models", []))
+        for field, limit in (
+            ("models", 300),
+            ("video_models", 200),
+            ("chat_models", 300),
+            ("all_models", 500),
+            ("detected_groups", 20),
+        ):
+            if field in payload:
+                connection[field] = self._models(payload.get(field), limit)
+            else:
+                connection[field] = self._models(connection.get(field, []), limit)
+        if "m2a_protocol" in payload:
+            connection["m2a_protocol"] = bool(payload.get("m2a_protocol"))
         api_key = str(payload.get("api_key") or "").strip()
         clear_api_key = bool(payload.get("clear_api_key"))
         if clear_api_key:
             connection.pop("api_key_dpapi", None)
+            connection.pop("api_key_keybox", None)
             self.session_api_keys.pop(connection_id, None)
         elif api_key:
-            if os.name == "nt":
-                connection["api_key_dpapi"] = protect_windows_secret(api_key)
-                self.session_api_keys.pop(connection_id, None)
-            else:
+            try:
+                scheme, encoded = protect_local_secret(api_key)
                 connection.pop("api_key_dpapi", None)
+                connection.pop("api_key_keybox", None)
+                connection[f"api_key_{scheme}"] = encoded
+                self.session_api_keys.pop(connection_id, None)
+            except OSError:
                 self.session_api_keys[connection_id] = api_key
+
+    def cli_agent_paths(self) -> dict[str, str]:
+        with self.lock:
+            raw = self.data.get("cli_agent_paths")
+            if not isinstance(raw, dict):
+                return {}
+            return {
+                k: clean(raw.get(k))[:400]
+                for k in ("codex", "claude", "agy")
+                if clean(raw.get(k))
+            }
+
+    def set_cli_agent_paths(self, payload: dict[str, Any]) -> dict[str, str]:
+        with self.lock:
+            current = dict(self.data.get("cli_agent_paths") or {}) if isinstance(self.data.get("cli_agent_paths"), dict) else {}
+            for k in ("codex", "claude", "agy"):
+                if k in payload:
+                    val = clean(payload.get(k))[:400]
+                    if val:
+                        current[k] = val
+                    else:
+                        current.pop(k, None)
+            self.data["cli_agent_paths"] = current
+            self.persist()
+            return dict(current)
 
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -1226,7 +1379,7 @@ class Settings:
             connections = self._stored_connections()
             connections.append(connection)
             self.data["connections"] = connections
-            self.data["schema_version"] = 2
+            self.data["schema_version"] = 3
             if payload.get("activate", True) or not self._active_connection_id():
                 self.data["active_connection_id"] = connection_id
             self.persist()
@@ -1282,41 +1435,69 @@ class Settings:
             self.persist()
         return self.snapshot()
 
-    def resolve(self, connection_id: object = "") -> dict[str, str]:
-        requested_id = clean(connection_id) or self._active_connection_id()
-        if not requested_id:
-            raise ValueError("请先添加连接配置")
-        if requested_id == self.ENVIRONMENT_ID:
-            environment = self._environment_connection()
-            if not environment:
-                raise ValueError("环境变量连接当前不可用")
+    @staticmethod
+    def _snapshot_supports_model(conn_snapshot: dict[str, Any], target_model: str) -> bool:
+        target = target_model.strip().lower()
+        if not target:
+            return False
+        for field in ("all_models", "models", "video_models", "chat_models"):
+            items = conn_snapshot.get(field) or []
+            if any(clean(m).lower() == target for m in items):
+                return True
+        return False
+
+    def resolve(self, connection_id: object = "", target_model: object = "") -> dict[str, Any]:
+        explicit_id = clean(connection_id)
+        requested_id = explicit_id or self._active_connection_id()
+        model_name = clean(target_model)
+        snap = self.snapshot()
+        auto_route = snap.get("auto_route_groups", True) is not False
+        ready_conns = [c for c in snap["connections"] if c.get("key_configured")]
+
+        chosen_snapshot = next((c for c in ready_conns if c["id"] == requested_id), None)
+        if auto_route and model_name:
+            chosen_synced = bool(chosen_snapshot and (chosen_snapshot.get("all_models") or chosen_snapshot.get("models")))
+            if explicit_id and chosen_snapshot and self._snapshot_supports_model(chosen_snapshot, model_name):
+                pass
+            elif not chosen_snapshot or (chosen_synced and not self._snapshot_supports_model(chosen_snapshot, model_name)):
+                matched = next((c for c in ready_conns if self._snapshot_supports_model(c, model_name)), None)
+                if matched:
+                    chosen_snapshot = matched
+
+        if not chosen_snapshot and ready_conns and not clean(connection_id):
+            chosen_snapshot = ready_conns[0]
+
+        if not chosen_snapshot:
+            if not snap["connections"]:
+                raise ValueError("请先在右上角「设置 → 连接」中添加小恐龙 API Key")
+            raise ValueError("请先为当前连接配置有效的 API Key")
+
+        cid = chosen_snapshot["id"]
+        if cid == self.ENVIRONMENT_ID:
             api_key = os.environ.get("KLONG_API_KEY", "").strip()
-            connection = environment
         else:
-            stored = self._stored_connection(self._connection_id(requested_id))
-            if not stored:
-                raise ValueError("连接配置不存在")
-            api_key = self._stored_api_key(stored)
-            connection = self._stored_snapshot(stored)
+            stored = self._stored_connection(self._connection_id(cid))
+            api_key = self._stored_api_key(stored) if stored else ""
         if not api_key:
             raise ValueError("请先为当前连接填写 API Key")
         return {
-            "id": requested_id,
-            "name": str(connection["name"]),
+            "id": cid,
+            "name": str(chosen_snapshot["name"]),
             "api_key": api_key,
-            "base_url": str(connection["base_url"]),
-            "default_model": str(connection["default_model"]),
+            "base_url": str(chosen_snapshot["base_url"]),
+            "default_model": str(chosen_snapshot["default_model"]),
+            "m2a_protocol": bool(chosen_snapshot.get("m2a_protocol")),
         }
 
     def api_key(self, connection_id: object = "") -> str:
         try:
-            return self.resolve(connection_id)["api_key"]
+            return str(self.resolve(connection_id)["api_key"])
         except ValueError:
             return ""
 
     def base_url(self, connection_id: object = "") -> str:
         try:
-            return self.resolve(connection_id)["base_url"]
+            return str(self.resolve(connection_id)["base_url"])
         except ValueError:
             return DEFAULT_BASE_URL
 
@@ -1328,14 +1509,14 @@ class Settings:
 
     def test(self, payload: dict[str, Any]) -> dict[str, Any]:
         connection_id = clean(payload.get("connection_id"))
-        current: dict[str, str] = {}
+        current: dict[str, Any] = {}
         if connection_id:
             try:
                 current = self.resolve(connection_id)
             except ValueError:
                 current = {}
         base_url = validate_base_url(payload.get("base_url") or current.get("base_url") or DEFAULT_BASE_URL)
-        api_key = str(payload.get("api_key") or "").strip() or current.get("api_key", "")
+        api_key = str(payload.get("api_key") or "").strip() or str(current.get("api_key") or "")
         if not api_key:
             raise ValueError("请先填写 API Key")
         environment = os.environ.copy()
@@ -1361,22 +1542,46 @@ class Settings:
             message = (completed.stderr or completed.stdout or "连接测试失败").strip()
             raise ValueError(message[-500:])
         try:
-            models = [clean(item) for item in json.loads(completed.stdout.strip().splitlines()[-1]).get("models", []) if clean(item)]
-        except (ValueError, IndexError, AttributeError) as exc:
+            bundle = json.loads(completed.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError) as exc:
             raise ValueError("模型接口返回了无法识别的数据") from exc
-        models = list(dict.fromkeys(models))[:300]
+
+        image_models = self._models(bundle.get("models", []), 300)
+        video_models = self._models(bundle.get("video_models", []), 200)
+        chat_models = self._models(bundle.get("chat_models", []), 300)
+        all_models = self._models(bundle.get("all_models", []), 500)
+        detected_groups = self._models(bundle.get("detected_groups", []), 20)
+
         with self.lock:
+            now = now_iso()
             if connection_id == self.ENVIRONMENT_ID and self._environment_available():
-                self.data["environment_models"] = models
-                self.data["environment_models_synced_at"] = now_iso()
+                self.data["environment_models"] = image_models
+                self.data["environment_video_models"] = video_models
+                self.data["environment_chat_models"] = chat_models
+                self.data["environment_all_models"] = all_models
+                self.data["environment_detected_groups"] = detected_groups
+                self.data["environment_models_synced_at"] = now
                 self.persist()
             elif connection_id:
                 connection = self._stored_connection(connection_id)
                 if connection:
-                    connection["models"] = models
-                    connection["models_synced_at"] = now_iso()
+                    connection["models"] = image_models
+                    connection["video_models"] = video_models
+                    connection["chat_models"] = chat_models
+                    connection["all_models"] = all_models
+                    connection["detected_groups"] = detected_groups
+                    connection["models_synced_at"] = now
                     self.persist()
-        return {"ok": True, "models": models, "model_count": len(models)}
+        return {
+            "ok": True,
+            "models": image_models,
+            "video_models": video_models,
+            "chat_models": chat_models,
+            "all_models": all_models,
+            "detected_groups": detected_groups,
+            "model_count": len(image_models),
+            "total_model_count": len(all_models),
+        }
 
 
 class Gallery:
@@ -1398,18 +1603,18 @@ class Gallery:
             relative_text = base64.urlsafe_b64decode(image_id + padding).decode("utf-8")
             relative = PurePosixPath(relative_text)
         except (ValueError, UnicodeDecodeError) as exc:
-            raise ValueError("invalid image id") from exc
+            raise ValueError("invalid media id") from exc
         if relative.is_absolute() or ".." in relative.parts:
-            raise ValueError("invalid image path")
+            raise ValueError("invalid media path")
         target = (self.output_dir / Path(*relative.parts)).resolve()
         if (
             self.output_dir not in target.parents
             or self.private_dir == target
             or self.private_dir in target.parents
-            or target.suffix.lower() not in IMAGE_EXTENSIONS
+            or target.suffix.lower() not in MEDIA_EXTENSIONS
             or not target.is_file()
         ):
-            raise ValueError("image not found")
+            raise ValueError("media not found")
         return target
 
     def _metadata(self) -> dict[str, dict[str, Any]]:
@@ -1423,18 +1628,27 @@ class Gallery:
                 for image in data.get("images", []):
                     relative = clean(image.get("path"))
                     if relative and relative not in mapped:
-                        mapped[relative] = {**data, **image}
+                        mapped[relative] = {**data, **image, "media_type": "image"}
+                for video in data.get("videos", []):
+                    relative = clean(video.get("path"))
+                    if relative and relative not in mapped:
+                        mapped[relative] = {**data, **video, "media_type": "video"}
             except (OSError, ValueError, AttributeError):
                 continue
         return mapped
 
-    def _active_records(self, keyword: str = "") -> list[dict[str, Any]]:
+    def _active_records(self, keyword: str = "", media_type: str = "all") -> list[dict[str, Any]]:
         keyword = clean(keyword)[:200].casefold()
+        media_filter = clean(media_type).lower() or "all"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         metadata = self._metadata()
         records = []
         for path in self.output_dir.rglob("*"):
-            if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS or self.private_dir in path.parents:
+            suffix = path.suffix.lower()
+            if not path.is_file() or suffix not in MEDIA_EXTENSIONS or self.private_dir in path.parents:
+                continue
+            item_kind = "video" if suffix in VIDEO_EXTENSIONS else "image"
+            if media_filter in {"image", "video"} and item_kind != media_filter:
                 continue
             try:
                 stat = path.stat()
@@ -1445,19 +1659,24 @@ class Gallery:
             haystack = " ".join((path.name, clean(detail.get("prompt")), clean(detail.get("model")))).casefold()
             if keyword and keyword not in haystack:
                 continue
-            image_id = self.image_id(path)
+            media_id = self.image_id(path)
             records.append({
-                "id": image_id,
+                "id": media_id,
+                "media_type": item_kind,
                 "name": path.name,
                 "relative_path": relative,
                 "bytes": stat.st_size,
                 "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-                "url": f"/api/gallery/image?id={image_id}",
+                "url": f"/api/gallery/image?id={media_id}",
+                "remote_url": clean(detail.get("remote_url")),
                 "prompt": clean_multiline(detail.get("prompt")),
                 "model": clean(detail.get("model")),
                 "protocol": clean(detail.get("protocol")),
                 "mode": clean(detail.get("mode")),
-                "size": clean(detail.get("size")),
+                "size": clean(detail.get("size") or detail.get("resolution")),
+                "resolution": clean(detail.get("resolution")),
+                "aspect_ratio": clean(detail.get("aspect_ratio")),
+                "seconds": detail.get("seconds"),
                 "connection_id": clean(detail.get("connection_id")),
                 "connection_name": clean(detail.get("connection_name")),
                 "width": detail.get("width"),
@@ -1469,19 +1688,90 @@ class Gallery:
             })
         return records
 
+    def recent_assets(self, media_type: str = "all", limit: int = 8) -> list[dict[str, Any]]:
+        with self.lock:
+            records = self._active_records("", media_type)
+            self._sort_records(records, "created_desc")
+            return [self._public(r) for r in records[:max(1, min(30, limit))]]
+
+    def save_uploaded_image(self, data_url: str, filename: str = "") -> dict[str, Any]:
+        raw = str(data_url or "").strip()
+        if "," not in raw:
+            raise ValueError("invalid image data URL")
+        header, encoded = raw.split(",", 1)
+        matched = re.fullmatch(r"data:(image/(?:png|jpeg|webp));base64", header, re.IGNORECASE)
+        if not matched:
+            raise ValueError("uploaded image must be PNG, JPEG, or WebP")
+        expected_mime = matched.group(1).lower()
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("corrupted base64 image payload") from exc
+        if not content or len(content) > MAX_INPUT_BYTES:
+            raise ValueError("uploaded image must be non-empty and not exceed 20 MiB")
+        actual_mime = image_mime(content)
+        if actual_mime != expected_mime:
+            raise ValueError("uploaded image content does not match MIME header")
+        ext = ".png" if actual_mime == "image/png" else ".webp" if actual_mime == "image/webp" else ".jpg"
+        raw_stem = Path(clean(filename) or "reference").stem
+        safe_stem = re.sub(r"[^A-Za-z0-9._\u4e00-\u9fff-]+", "-", raw_stem).strip("-")[:48] or "reference"
+        upload_dir = self.output_dir / "uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        target = upload_dir / f"{safe_stem}-{secrets.token_hex(4)}{ext}"
+        target.write_bytes(content)
+        stat = target.stat()
+        media_id = self.image_id(target)
+        return {
+            "id": media_id,
+            "media_type": "image",
+            "name": target.name,
+            "relative_path": target.relative_to(self.output_dir).as_posix(),
+            "bytes": stat.st_size,
+            "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            "url": f"/api/gallery/image?id={media_id}",
+        }
+
+    def get_asset(self, asset_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            try:
+                target = self.resolve_image(asset_id)
+                relative = target.relative_to(self.output_dir).as_posix()
+                detail = self._metadata().get(relative, {})
+                return {
+                    "id": asset_id,
+                    "media_type": "video" if target.suffix.lower() in VIDEO_EXTENSIONS else "image",
+                    "path": target,
+                    "relative_path": relative,
+                    "remote_url": clean(detail.get("remote_url")),
+                    "prompt": clean_multiline(detail.get("prompt")),
+                    "model": clean(detail.get("model")),
+                }
+            except (OSError, ValueError):
+                return None
+
     def storage_stats(self) -> dict[str, int]:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         image_count = 0
+        video_count = 0
         total_bytes = 0
         for path in self.output_dir.rglob("*"):
-            if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS or self.private_dir in path.parents:
+            suffix = path.suffix.lower()
+            if not path.is_file() or suffix not in MEDIA_EXTENSIONS or self.private_dir in path.parents:
                 continue
             try:
                 total_bytes += path.stat().st_size
-                image_count += 1
+                if suffix in VIDEO_EXTENSIONS:
+                    video_count += 1
+                else:
+                    image_count += 1
             except OSError:
                 continue
-        return {"image_count": image_count, "total_bytes": total_bytes}
+        return {
+            "image_count": image_count + video_count,
+            "photo_count": image_count,
+            "video_count": video_count,
+            "total_bytes": total_bytes,
+        }
 
     @staticmethod
     def _sort_records(records: list[dict[str, Any]], sort: str) -> None:
@@ -1497,14 +1787,14 @@ class Gallery:
     def _public(record: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in record.items() if not key.startswith("_")}
 
-    def page(self, offset: int, limit: int, keyword: str = "", sort: str = "created_desc") -> dict[str, Any]:
+    def page(self, offset: int, limit: int, keyword: str = "", sort: str = "created_desc", media_type: str = "all") -> dict[str, Any]:
         if offset < 0 or not 1 <= limit <= 60:
             raise ValueError("offset must be non-negative and limit must be 1-60")
         sort = clean(sort) or "created_desc"
         if sort not in self.SORTS:
             raise ValueError("invalid gallery sort")
         with self.lock:
-            records = self._active_records(keyword)
+            records = self._active_records(keyword, media_type)
             self._sort_records(records, sort)
             total = len(records)
             if total and offset >= total:
@@ -1522,13 +1812,15 @@ class Gallery:
                 "has_previous": page > 1,
                 "has_more": offset + len(items) < total,
                 "sort": sort,
+                "media_type": media_type,
             }
 
     def _selection(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         scope = clean(payload.get("scope")) or "ids"
         if scope not in {"ids", "query"}:
             raise ValueError("invalid gallery selection scope")
-        records = self._active_records(clean(payload.get("keyword")) if scope == "query" else "")
+        media_type = clean(payload.get("media_type")) or "all"
+        records = self._active_records(clean(payload.get("keyword")) if scope == "query" else "", media_type if scope == "query" else "all")
         by_id = {item["id"]: item for item in records}
         raw_excluded = payload.get("exclude_ids", [])
         raw_ids = payload.get("ids", [])
@@ -1594,49 +1886,65 @@ class Gallery:
                 archive_path.unlink(missing_ok=True)
                 raise
 
+    def _decorate_media_list(self, raw_items: object) -> list[dict[str, Any]]:
+        decorated_items: list[dict[str, Any]] = []
+        if not isinstance(raw_items, list):
+            return decorated_items
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict):
+                continue
+            item = dict(raw_item)
+            try:
+                path = Path(str(item.get("output"))).resolve()
+                path.relative_to(self.output_dir)
+                media_id = self.image_id(path)
+            except (OSError, ValueError):
+                decorated_items.append(item)
+                continue
+            item.update(id=media_id, url=f"/api/gallery/image?id={media_id}")
+            decorated_items.append(item)
+        return decorated_items
+
     def record_job(self, job: dict[str, Any], payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         decorated = dict(result)
-        images = []
-        for raw_image in result.get("images", []):
-            image = dict(raw_image)
-            try:
-                path = Path(str(image.get("output"))).resolve()
-                path.relative_to(self.output_dir)
-                image_id = self.image_id(path)
-            except (OSError, ValueError):
-                images.append(image)
-                continue
-            image.update(id=image_id, url=f"/api/gallery/image?id={image_id}")
-            images.append(image)
-        decorated["images"] = images
+        decorated["images"] = self._decorate_media_list(result.get("images", []))
+        decorated["videos"] = self._decorate_media_list(result.get("videos", []))
         with self.lock:
             record_generation_manifest(self.output_dir, job, payload, result)
         return decorated
 
-    def _job_from_manifest(self, data: dict[str, Any]) -> dict[str, Any] | None:
-        job_id = clean(data.get("job_id"))
-        if not job_id:
-            return None
-        images = []
-        for raw_image in data.get("images", []):
-            if not isinstance(raw_image, dict):
+    def _restore_manifest_media(self, raw_items: object, allowed_extensions: set[str]) -> list[dict[str, Any]]:
+        restored: list[dict[str, Any]] = []
+        if not isinstance(raw_items, list):
+            return restored
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict):
                 continue
-            image = dict(raw_image)
-            relative = clean(image.pop("path", ""))
+            entry = dict(raw_item)
+            relative = clean(entry.pop("path", ""))
             try:
                 path = (self.output_dir / Path(*PurePosixPath(relative).parts)).resolve()
                 if (
                     self.output_dir not in path.parents
                     or self.private_dir in path.parents
-                    or path.suffix.lower() not in IMAGE_EXTENSIONS
+                    or path.suffix.lower() not in allowed_extensions
                     or not path.is_file()
                 ):
-                    raise ValueError("image not found")
-                image_id = self.image_id(path)
-                image.update(output=str(path), id=image_id, url=f"/api/gallery/image?id={image_id}")
+                    raise ValueError("media not found")
+                media_id = self.image_id(path)
+                entry.update(output=str(path), id=media_id, url=f"/api/gallery/image?id={media_id}")
             except (OSError, ValueError):
-                image["output"] = str(self.output_dir / Path(*PurePosixPath(relative).parts)) if relative else ""
-            images.append(image)
+                entry["output"] = str(self.output_dir / Path(*PurePosixPath(relative).parts)) if relative else ""
+            restored.append(entry)
+        return restored
+
+    def _job_from_manifest(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        job_id = clean(data.get("job_id"))
+        if not job_id:
+            return None
+        media_type = clean(data.get("media_type")) or ("video" if data.get("videos") else "image")
+        images = self._restore_manifest_media(data.get("images", []), IMAGE_EXTENSIONS)
+        videos = self._restore_manifest_media(data.get("videos", []), VIDEO_EXTENSIONS)
         duration = data.get("duration_seconds")
         if duration is None:
             try:
@@ -1645,21 +1953,26 @@ class Gallery:
                 duration = round(max(0.0, (completed - started).total_seconds()), 3)
             except (TypeError, ValueError):
                 duration = 0
+        default_count = len(videos) if media_type == "video" else len(images)
         result = {
+            "media_type": media_type,
             "protocol": clean(data.get("protocol")),
             "mode": clean(data.get("mode")),
             "model": clean(data.get("model")),
-            "requested": int(data.get("requested", data.get("count", max(1, len(images)))) or 1),
-            "succeeded": int(data.get("succeeded", len(images)) or 0),
+            "remote_task_id": clean(data.get("remote_task_id")),
+            "requested": int(data.get("requested", data.get("count", max(1, default_count))) or 1),
+            "succeeded": int(data.get("succeeded", default_count) or 0),
             "failed": int(data.get("failed", 0) or 0),
             "duration_seconds": duration,
             "images": images,
+            "videos": videos,
             "failures": data.get("failures", []),
             "batches": data.get("batches", []),
             "current_batch": data.get("current_batch"),
         }
         return {
             "id": job_id,
+            "media_type": media_type,
             "name": clean(data.get("name")) or f"历史任务 {job_id[:6]}",
             "status": clean(data.get("status")) or "completed",
             "created_at": data.get("created_at", ""),
@@ -1674,7 +1987,10 @@ class Gallery:
             "size": clean(data.get("size")),
             "aspect_ratio": clean(data.get("aspect_ratio")),
             "image_size": clean(data.get("image_size")).upper(),
-            "count": int(data.get("count", max(1, len(images))) or 1),
+            "resolution": clean(data.get("resolution")),
+            "seconds": int(data.get("seconds") or 0),
+            "remote_task_id": clean(data.get("remote_task_id")),
+            "count": int(data.get("count", max(1, default_count)) or 1),
             "concurrency": int(data.get("concurrency", 1) or 1),
             "progress": [str(line) for line in data.get("progress", [])][-80:],
             "result": result,
@@ -1748,15 +2064,289 @@ class Jobs:
         with self.lock:
             return any(job.get("status") in {"queued", "running"} for job in self.jobs.values())
 
+    def cli_agent_paths(self) -> dict[str, str]:
+        with self.lock:
+            raw = self.data.get("cli_agent_paths")
+            if not isinstance(raw, dict):
+                return {}
+            return {
+                k: clean(raw.get(k))[:400]
+                for k in ("codex", "claude", "agy")
+                if clean(raw.get(k))
+            }
+
+    def set_cli_agent_paths(self, payload: dict[str, Any]) -> dict[str, str]:
+        with self.lock:
+            current = dict(self.data.get("cli_agent_paths") or {}) if isinstance(self.data.get("cli_agent_paths"), dict) else {}
+            for k in ("codex", "claude", "agy"):
+                if k in payload:
+                    val = clean(payload.get(k))[:400]
+                    if val:
+                        current[k] = val
+                    else:
+                        current.pop(k, None)
+            self.data["cli_agent_paths"] = current
+            self.persist()
+            return dict(current)
+
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
-        connection = self.settings.resolve(payload.get("connection_id"))
         prompt = clean_multiline(payload.get("prompt"))
         if not prompt or len(prompt) > 100_000:
             raise ValueError("prompt is required and must not exceed 100,000 characters")
+        requested_media_type = clean(payload.get("media_type")).lower()
+        model = clean(payload.get("model"))
+        if not model:
+            model = "seedance2.5" if requested_media_type == "video" else "gpt-image-2"
+
+        info = resolve_model_info(model) or {}
+        media_type = requested_media_type if requested_media_type in {"image", "video"} else ("video" if info.get("kind") == "video" else "image")
+        connection = self.settings.resolve(payload.get("connection_id"), target_model=model)
+
+        if media_type == "video":
+            return self._create_video_job(payload, prompt, model, connection)
+        return self._create_image_job(payload, prompt, model, connection, info)
+
+    def _create_video_job(
+        self,
+        payload: dict[str, Any],
+        prompt: str,
+        model: str,
+        connection: dict[str, Any],
+    ) -> dict[str, Any]:
+        spec = video_model_spec(model)
+        allowed_res = [str(r).lower() for r in (spec.get("resolutions") or ["720p"])]
+        resolution = clean(payload.get("resolution")).lower() or allowed_res[0]
+        if resolution not in allowed_res:
+            if resolution == "720p" and "768p" in allowed_res:
+                resolution = "768p"
+            elif resolution == "1080p" and "1088p" in allowed_res:
+                resolution = "1088p"
+            elif "720p" in allowed_res:
+                resolution = "720p"
+            elif "1080p" in allowed_res:
+                resolution = "1080p"
+            else:
+                resolution = allowed_res[0]
+        allowed_ratios = list(spec.get("ratios") or ["16:9"])
+        aspect_ratio = clean(payload.get("aspect_ratio")) or allowed_ratios[0]
+        if aspect_ratio not in allowed_ratios:
+            aspect_ratio = allowed_ratios[0]
+        min_s = int(spec.get("min_seconds") or 1)
+        max_s = int(spec.get("max_seconds") or 30)
+        def_s = int(spec.get("default_seconds") or 5)
+        seconds = max(min_s, min(max_s, int(payload.get("seconds") or def_s)))
+        task_mode = clean(payload.get("task_mode")).lower() or "generate"
+        if task_mode not in {"generate", "edit", "extend"}:
+            task_mode = "generate"
+
+        last_frame_url = ""
+        raw_last = str(payload.get("last_frame") or "").strip()
+        if raw_last.lower().startswith(("https://", "http://", "data:image/")):
+            last_frame_url = raw_last
+        elif clean(payload.get("last_frame_asset_id")):
+            lf_asset = self.gallery.get_asset(clean(payload.get("last_frame_asset_id")))
+            if lf_asset and lf_asset["media_type"] == "image":
+                if lf_asset.get("remote_url"):
+                    last_frame_url = lf_asset["remote_url"]
+                else:
+                    lf_bytes = lf_asset["path"].read_bytes()
+                    if len(lf_bytes) <= MAX_INPUT_BYTES:
+                        lf_mime = image_mime(lf_bytes, "image/png")
+                        last_frame_url = f"data:{lf_mime};base64,{base64.b64encode(lf_bytes).decode('ascii')}"
+
+        reference_urls: list[str] = []
+        raw_refs = payload.get("reference_images") or []
+        if isinstance(raw_refs, list):
+            for item in raw_refs[:10]:
+                val = str(item or "").strip()
+                if val.lower().startswith(("https://", "http://", "data:image/")):
+                    reference_urls.append(val)
+
+        ref_asset_ids = payload.get("reference_asset_ids") or []
+        if isinstance(ref_asset_ids, list):
+            for asset_id in ref_asset_ids[:5]:
+                asset = self.gallery.get_asset(clean(asset_id))
+                if not asset or asset["media_type"] != "image":
+                    continue
+                if asset.get("remote_url"):
+                    reference_urls.append(asset["remote_url"])
+                else:
+                    img_bytes = asset["path"].read_bytes()
+                    if len(img_bytes) <= MAX_INPUT_BYTES:
+                        mime = image_mime(img_bytes, "image/png")
+                        b64 = base64.b64encode(img_bytes).decode("ascii")
+                        reference_urls.append(f"data:{mime};base64,{b64}")
+
+        resume_task_id = clean(payload.get("resume_task_id"))
+        if resume_task_id and not re.fullmatch(r"[A-Za-z0-9_.:-]{4,120}", resume_task_id):
+            raise ValueError("invalid resume_task_id")
+
+        job_id = secrets.token_hex(8)
+        created_at = now_iso()
+        mode = "image-to-video" if reference_urls else task_mode if task_mode != "generate" else "text-to-video"
+        job = {
+            "id": job_id,
+            "media_type": "video",
+            "name": clean(payload.get("filename")) or f"视频任务 {job_id[:6]}",
+            "status": "queued",
+            "created_at": created_at,
+            "updated_at": created_at,
+            "completed_at": "",
+            "prompt": prompt,
+            "model": model,
+            "connection_id": connection["id"],
+            "connection_name": connection["name"],
+            "protocol": "openai-video",
+            "mode": mode,
+            "aspect_ratio": aspect_ratio,
+            "resolution": resolution,
+            "seconds": seconds,
+            "task_mode": task_mode,
+            "remote_task_id": resume_task_id,
+            "count": 1,
+            "concurrency": 1,
+            "progress": [],
+            "result": {
+                "media_type": "video",
+                "model": model,
+                "protocol": "openai-video",
+                "mode": mode,
+                "requested": 1,
+                "succeeded": 0,
+                "failed": 0,
+                "duration_seconds": 0,
+                "videos": [],
+                "images": [],
+                "failures": [],
+            },
+            "error": "",
+        }
+        with self.lock:
+            self.jobs[job_id] = job
+        threading.Thread(
+            target=self.run_video,
+            args=(job_id, payload, connection, reference_urls, last_frame_url),
+            daemon=True,
+        ).start()
+        return copy.deepcopy(job)
+
+    def run_video(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        connection: dict[str, Any],
+        reference_urls: list[str],
+        last_frame_url: str = "",
+    ) -> None:
+        job = self.jobs[job_id]
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        stem = job_output_stem(payload.get("filename") or "video", job_id)
+        output = self.output_dir / f"{stem}.mp4"
+        command = [
+            sys.executable,
+            str(GENERATE_VIDEO_SCRIPT),
+            "--model", job["model"],
+            "--prompt", job["prompt"],
+            "--seconds", str(job["seconds"]),
+            "--resolution", job["resolution"],
+            "--aspect-ratio", job["aspect_ratio"],
+            "--task-mode", job.get("task_mode", "generate"),
+            "--output", str(output),
+            "--job-id", job_id,
+            "--name", job["name"],
+            "--gallery-dir", str(self.output_dir),
+            "--connection-id", job["connection_id"],
+            "--connection-name", job["connection_name"],
+            "--no-history",
+        ]
+        for ref_url in reference_urls:
+            command += ["--reference-image", ref_url]
+        if last_frame_url:
+            command += ["--last-frame", last_frame_url]
+        if clean(job.get("remote_task_id")):
+            command += ["--resume-task-id", clean(job.get("remote_task_id"))]
+
+        started_at = now_iso()
+        job.update(status="running", started_at=started_at, updated_at=started_at)
+        try:
+            environment = os.environ.copy()
+            environment["KLONG_API_KEY"] = connection["api_key"]
+            environment["KLONG_BASE_URL"] = connection["base_url"]
+            environment["KLONG_DEFAULT_MODEL"] = connection["default_model"]
+            environment["PYTHONIOENCODING"] = "utf-8"
+            environment["PYTHONUTF8"] = "1"
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=environment,
+            )
+            assert process.stderr is not None
+            for line in process.stderr:
+                stripped = line.strip()
+                with self.lock:
+                    job["progress"] = (job["progress"] + [stripped])[-80:]
+                    task_match = re.search(r"task_id=([A-Za-z0-9_.:-]+)", stripped)
+                    if task_match:
+                        job["remote_task_id"] = task_match.group(1)
+                    job["updated_at"] = now_iso()
+            stdout = process.stdout.read() if process.stdout else ""
+            return_code = process.wait()
+            result = None
+            try:
+                output_payload = json.loads(stdout.strip().splitlines()[-1])
+                result = output_payload.get("result", output_payload)
+                if not isinstance(result, dict):
+                    result = None
+            except (ValueError, IndexError):
+                result = None
+
+            completed_at = now_iso()
+            if result is None:
+                err_msg = stdout.strip() or "Video generation failed"
+                result = {
+                    "media_type": "video",
+                    "model": job["model"],
+                    "protocol": "openai-video",
+                    "mode": job["mode"],
+                    "requested": 1,
+                    "succeeded": 0,
+                    "failed": 1,
+                    "videos": [],
+                    "images": [],
+                    "failures": [{"error": err_msg}],
+                }
+            result_error = ""
+            if result.get("failures"):
+                result_error = "; ".join(clean(item.get("error")) for item in result["failures"] if clean(item.get("error")))
+            status = "completed" if return_code == 0 else "failed"
+            if return_code != 0 and isinstance(result, dict) and "remote_task_id" in result:
+                job["remote_task_id"] = clean(result.get("remote_task_id"))
+            job.update(
+                status=status,
+                updated_at=completed_at,
+                completed_at=completed_at,
+                error="" if return_code == 0 else (result_error or "Video generation failed")[:1000],
+            )
+            job["result"] = self.gallery.record_job(job, payload, result)
+        except OSError as exc:
+            completed_at = now_iso()
+            job.update(status="failed", updated_at=completed_at, completed_at=completed_at, error=str(exc)[:1000])
+
+    def _create_image_job(
+        self,
+        payload: dict[str, Any],
+        prompt: str,
+        model: str,
+        connection: dict[str, Any],
+        model_info: dict[str, Any],
+    ) -> dict[str, Any]:
         count, concurrency = int(payload.get("count", 1)), int(payload.get("concurrency", 1))
         if not 1 <= count <= 100 or not 1 <= concurrency <= count:
             raise ValueError("count must be 1-100 and concurrency must be between 1 and count")
-        model = clean(payload.get("model") or "gpt-image-2")
 
         continue_job_id = clean(payload.get("continue_job_id"))
         if continue_job_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", continue_job_id):
@@ -1770,19 +2360,31 @@ class Jobs:
             raise ValueError("要继续的任务不存在")
 
         input_images = normalize_input_images(payload)
-        payload = {**payload, "input_images": input_images}
+        asset_paths: list[str] = []
+        raw_asset_ids = payload.get("reference_asset_ids") or []
+        if isinstance(raw_asset_ids, list):
+            for aid in raw_asset_ids[:MAX_INPUT_IMAGES]:
+                asset = self.gallery.get_asset(clean(aid))
+                if asset and asset["media_type"] == "image":
+                    asset_paths.append(str(asset["path"]))
+
+        payload = {**payload, "input_images": input_images, "_asset_paths": asset_paths}
         payload.pop("input_image", None)
         previous_result, previous_batches = continuation_result(previous_job)
         job_id = continue_job_id or secrets.token_hex(8)
         batch_id = secrets.token_hex(8)
         created_at = now_iso()
-        mode = "image-to-image" if input_images else "text-to-image"
+        mode = "image-to-image" if (input_images or asset_paths) else "text-to-image"
         size = clean(payload.get("size"))
         requested_protocol = clean(payload.get("protocol"))
+        if not requested_protocol and connection.get("m2a_protocol"):
+            requested_protocol = "m2a"
         model_family = model.lower()
-        is_gemini = requested_protocol == "gemini" or model_family.startswith("gemini-")
+        is_gemini = requested_protocol == "gemini" or (
+            requested_protocol != "m2a" and (model_info.get("protocol") == "gemini" or model_family.startswith("gemini-"))
+        )
         exact_model = model_family.startswith("gpt-image-") and model_family.endswith("-exact")
-        if size and not exact_model and not model_family.startswith("nano-banana") and not is_gemini:
+        if size and not exact_model and not model_family.startswith(("nano-banana", "nana-banana")) and not is_gemini:
             size, _ = constrain_image_size(size)
         aspect_ratio = clean(payload.get("aspect_ratio"))
         image_size = clean(payload.get("image_size")).upper()
@@ -1790,20 +2392,23 @@ class Jobs:
             aspect_ratio = ""
         if image_size.lower() == "auto":
             image_size = ""
-        if is_gemini:
+        if is_gemini or requested_protocol == "m2a":
             if aspect_ratio and aspect_ratio not in GEMINI_RATIOS:
-                raise ValueError(f"Gemini does not support aspect_ratio={aspect_ratio}")
+                raise ValueError(f"Unsupported aspect_ratio={aspect_ratio}")
             if image_size and image_size not in GEMINI_IMAGE_SIZES:
-                raise ValueError(f"Gemini does not support image_size={image_size}")
+                raise ValueError(f"Unsupported image_size={image_size}")
             preset = GEMINI_SIZE_PRESETS.get(size)
             if preset:
                 aspect_ratio = aspect_ratio or preset[0]
                 image_size = image_size or preset[1]
+            if is_gemini:
+                size = ""
         else:
             aspect_ratio = ""
             image_size = ""
         payload = {
             **payload,
+            "protocol": requested_protocol,
             "size": size,
             "aspect_ratio": aspect_ratio,
             "image_size": image_size,
@@ -1819,15 +2424,17 @@ class Jobs:
             "aspect_ratio": aspect_ratio,
             "image_size": image_size,
             "mode": mode,
-            "protocol": clean(payload.get("protocol")),
+            "protocol": requested_protocol,
             "connection_id": connection["id"],
             "connection_name": connection["name"],
             "count": count,
             "concurrency": concurrency,
         }
         queued_result = merge_generation_batch(previous_result, previous_batches, batch, {}, "queued")
+        queued_result["media_type"] = "image"
         job = {
             "id": job_id,
+            "media_type": "image",
             "batch_id": batch_id,
             "name": clean(previous_job.get("name")) if previous_job else clean(payload.get("filename")) or f"创作任务 {job_id[:6]}",
             "status": "queued",
@@ -1838,7 +2445,7 @@ class Jobs:
             "model": model,
             "connection_id": connection["id"],
             "connection_name": connection["name"],
-            "protocol": clean(payload.get("protocol")),
+            "protocol": requested_protocol,
             "mode": mode,
             "size": size,
             "aspect_ratio": aspect_ratio,
@@ -1862,7 +2469,7 @@ class Jobs:
         self,
         job_id: str,
         payload: dict[str, Any],
-        connection: dict[str, str],
+        connection: dict[str, Any],
         previous_result: dict[str, Any],
         previous_batches: list[dict[str, Any]],
         batch: dict[str, Any],
@@ -1888,24 +2495,51 @@ class Jobs:
         ]
         protocol, size = clean(payload.get("protocol")), clean(payload.get("size"))
         quality = clean(payload.get("quality"))
-        if protocol in {"openai", "gemini"}:
+        delivery = clean(payload.get("delivery")).lower()
+        output_format = clean(payload.get("output_format")).lower()
+        if protocol in {"openai", "gemini", "m2a"}:
             command += ["--protocol", protocol]
-        if protocol == "gemini" or job["model"].lower().startswith("gemini-"):
+        if delivery in {"auto", "url", "b64"}:
+            command += ["--delivery", delivery]
+        if output_format in {"auto", "png", "jpeg", "webp", "gif", "svg"}:
+            command += ["--output-format", output_format]
+        if output_format == "gif":
+            fc = _nonnegative_int(payload.get("frame_count"), 0)
+            fd = _nonnegative_int(payload.get("frame_duration_ms"), 0)
+            if fc > 0:
+                command += ["--frame-count", str(min(120, fc))]
+            if fd > 0:
+                command += ["--frame-duration-ms", str(min(10000, fd))]
+            if payload.get("gif_only", True):
+                command += ["--gif-only"]
+        if protocol in {"gemini", "m2a"} or job["model"].lower().startswith("gemini-"):
             aspect_ratio = clean(payload.get("aspect_ratio"))
             image_size = clean(payload.get("image_size")).upper()
             if aspect_ratio:
                 command += ["--aspect-ratio", aspect_ratio]
             if image_size:
                 command += ["--image-size", image_size]
+            if protocol == "m2a" and size:
+                command += ["--size", size]
         elif size:
             command += ["--size", size]
-        if quality:
+        else:
+            aspect_ratio = clean(payload.get("aspect_ratio"))
+            image_size = clean(payload.get("image_size")).upper()
+            if aspect_ratio and aspect_ratio in GEMINI_RATIOS:
+                command += ["--aspect-ratio", aspect_ratio]
+            if image_size and image_size in GEMINI_IMAGE_SIZES:
+                command += ["--image-size", image_size]
+        if quality and quality != "auto":
             command += ["--quality", quality]
+        for existing_path in payload.get("_asset_paths") or []:
+            command += ["--input-image", str(existing_path)]
 
         def finish(batch_result: dict[str, Any], status: str, error: str = "") -> None:
             completed_at = now_iso()
             completed_batch = {**batch, "status": status, "completed_at": completed_at}
             merged = merge_generation_batch(previous_result, previous_batches, completed_batch, batch_result, status)
+            merged["media_type"] = "image"
             job.update(
                 status=status,
                 updated_at=completed_at,
@@ -1936,6 +2570,26 @@ class Jobs:
                 finally:
                     handle.close()
                 command += ["--input-image", handle.name]
+            mask_data = str(payload.get("mask_image") or "").strip()
+            if mask_data and output_format not in {"gif", "svg"}:
+                m_header, m_encoded = mask_data.split(",", 1)
+                m_matched = re.fullmatch(r"data:(image/(?:png|jpeg|webp));base64", m_header, re.IGNORECASE)
+                if not m_matched:
+                    raise ValueError("mask image must be a PNG, JPEG, or WebP data URL")
+                m_mime = m_matched.group(1).lower()
+                m_bytes = base64.b64decode(m_encoded, validate=True)
+                if not m_bytes or len(m_bytes) > MAX_INPUT_BYTES:
+                    raise ValueError("mask image must be non-empty and not exceed 20 MiB")
+                if image_mime(m_bytes) != m_mime:
+                    raise ValueError("mask image content does not match its MIME type")
+                m_sfx = ".png" if m_mime == "image/png" else ".webp" if m_mime == "image/webp" else ".jpg"
+                m_handle = tempfile.NamedTemporaryFile(delete=False, suffix=m_sfx)
+                temp_paths.append(m_handle.name)
+                try:
+                    m_handle.write(m_bytes)
+                finally:
+                    m_handle.close()
+                command += ["--mask", m_handle.name]
         except (binascii.Error, OSError, TypeError, ValueError) as exc:
             for temp_path in temp_paths:
                 Path(temp_path).unlink(missing_ok=True)
@@ -1956,6 +2610,7 @@ class Jobs:
             environment["KLONG_API_KEY"] = connection["api_key"]
             environment["KLONG_BASE_URL"] = connection["base_url"]
             environment["KLONG_DEFAULT_MODEL"] = connection["default_model"]
+            environment["KLONG_M2A_PROTOCOL"] = "1" if connection.get("m2a_protocol") else "0"
             environment["PYTHONIOENCODING"] = "utf-8"
             environment["PYTHONUTF8"] = "1"
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=environment)
@@ -1999,16 +2654,21 @@ class Jobs:
     @staticmethod
     def _summary(job: dict[str, Any]) -> dict[str, Any]:
         result = job.get("result") or {}
+        media_type = clean(job.get("media_type") or result.get("media_type")) or ("video" if result.get("videos") else "image")
         images = result.get("images") or []
+        videos = result.get("videos") or []
         thumbnail_url = next((clean(image.get("url")) for image in images if clean(image.get("url"))), "")
+        video_url = next((clean(video.get("url")) for video in videos if clean(video.get("url"))), "")
         return {
             "id": job.get("id", ""),
+            "media_type": media_type,
             "name": job.get("name", ""),
             "status": job.get("status", ""),
             "created_at": job.get("created_at", ""),
             "updated_at": job.get("updated_at") or job.get("completed_at") or job.get("created_at", ""),
             "completed_at": job.get("completed_at", ""),
             "model": job.get("model", ""),
+            "prompt": clean(job.get("prompt"))[:140],
             "connection_id": job.get("connection_id", ""),
             "connection_name": job.get("connection_name", ""),
             "count": result.get("requested", job.get("count", 1)),
@@ -2017,16 +2677,20 @@ class Jobs:
             "failed": result.get("failed", 0),
             "duration_seconds": result.get("duration_seconds", 0),
             "thumbnail_url": thumbnail_url,
+            "video_url": video_url,
         }
 
-    def history(self, limit: int = 50) -> dict[str, Any]:
+    def history(self, limit: int = 50, media_type: str = "all") -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise ValueError("history limit must be 1-100")
         merged = {job["id"]: job for job in self.gallery.historical_jobs()}
         with self.lock:
             merged.update({job_id: copy.deepcopy(job) for job_id, job in self.jobs.items()})
         jobs = sorted(merged.values(), key=lambda job: str(job.get("updated_at") or job.get("created_at", "")), reverse=True)
-        return {"items": [self._summary(job) for job in jobs[:limit]], "total": len(jobs)}
+        summaries = [self._summary(job) for job in jobs]
+        if media_type in {"image", "video"}:
+            summaries = [item for item in summaries if item.get("media_type") == media_type]
+        return {"items": summaries[:limit], "total": len(summaries)}
 
     def delete_history(self, job_id: str) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", job_id):
@@ -2062,6 +2726,92 @@ class AppServer(ThreadingHTTPServer):
         self.storage_source = str(storage_state["source"])
         self.storage_locked = bool(storage_state["locked"])
         self.default_output_dir = Path(storage_state["default_path"]).resolve()
+        self.agent = AgentManager(
+            self.gallery.output_dir,
+            dispatch_job=self.create_job,
+            list_assets=lambda mtype, limit: self.gallery.recent_assets(mtype, limit),
+            resolve_chat_connection=lambda cid, model: self.settings.resolve(cid, target_model=model),
+            default_image_model=self._preferred_image_model,
+            default_video_model=self._preferred_video_model,
+            available_image_models=lambda: self.settings.snapshot().get("keyring", {}).get("image_models") or [],
+            available_video_models=lambda: self.settings.snapshot().get("keyring", {}).get("video_models") or [],
+            resolve_asset_vision=self._resolve_asset_vision,
+            resolve_asset_path=self._resolve_asset_path,
+            search_prompts=self._search_prompts_for_agent,
+            cli_agent_paths=self.settings.cli_agent_paths,
+        )
+
+    def _resolve_asset_path(self, asset_id: str) -> Path | None:
+        asset = self.gallery.get_asset(clean(asset_id))
+        if not asset:
+            return None
+        p = asset.get("path")
+        return p if isinstance(p, Path) and p.is_file() else None
+
+    def _search_prompts_for_agent(self, keyword: str, category: str, limit: int) -> list[dict[str, Any]]:
+        lim = max(1, min(8, int(limit or 5)))
+        kw = clean(keyword)
+        cat = clean(category)
+        if cat.lower() == "all":
+            cat = ""
+        page = self.library.page(0, lim, kw, "", cat)
+        items = page.get("items") or []
+        if not items and cat:
+            page = self.library.page(0, lim, f"{kw} {cat}".strip(), "", "")
+            items = page.get("items") or []
+        return [
+            {
+                "id": str(it.get("id") or ""),
+                "title": str(it.get("title") or ""),
+                "category": str(it.get("category") or ""),
+                "source_name": str(it.get("source_name") or ""),
+                "image_model": str(it.get("image_model") or ""),
+                "prompt": str(it.get("prompt") or "")[:1800],
+            }
+            for it in items
+        ]
+
+    def _resolve_asset_vision(self, asset_id: str) -> tuple[str, str] | None:
+        asset = self.gallery.get_asset(clean(asset_id))
+        if not asset or asset.get("media_type") != "image":
+            return None
+        try:
+            raw = asset["path"].read_bytes()
+            if not raw or len(raw) > 8 * 1024 * 1024:
+                return None
+            mime = image_mime(raw, "image/png")
+            if mime == "application/octet-stream":
+                return None
+            return mime, base64.b64encode(raw).decode("ascii")
+        except OSError:
+            return None
+
+    def _preferred_image_model(self) -> str:
+        snap = self.settings.snapshot()
+        imgs = snap.get("keyring", {}).get("image_models") or []
+        for candidate in ("gpt-image-2.5", "gpt-image-2", "seedream-5.5", "nano-banana-pro", "gemini-3.1-flash-image-preview"):
+            if candidate in imgs:
+                return candidate
+        return imgs[0] if imgs else "gpt-image-2"
+
+    def _preferred_video_model(self) -> str:
+        snap = self.settings.snapshot()
+        vids = snap.get("keyring", {}).get("video_models") or []
+        for candidate in ("seedance2.5", "seedance2.5-flash", "seedance2.0", "wan-3.0"):
+            if candidate in vids:
+                return candidate
+        return vids[0] if vids else "seedance2.5"
+
+    def catalog_snapshot(self, *, force: bool = False) -> dict[str, Any]:
+        base_url = self.settings.snapshot().get("base_url") or DEFAULT_BASE_URL
+        catalog = sync_pricing_catalog(base_url, force=force)
+        return {
+            "base_url": catalog.get("base_url", base_url),
+            "fetched_at": catalog.get("fetched_at", 0),
+            "groups": catalog.get("groups", {}),
+            "models": list((catalog.get("models") or {}).values()),
+            "video_specs": BUILTIN_VIDEO_SPECS,
+        }
 
     def storage_snapshot(self) -> dict[str, Any]:
         stats = self.gallery.storage_stats()
@@ -2081,13 +2831,14 @@ class AppServer(ThreadingHTTPServer):
         with self.storage_lock:
             if self.storage_locked:
                 label = "KLONG_OUTPUT_DIR" if self.storage_source == "environment" else "--output-dir"
-                raise ValueError(f"图库位置由 {label} 控制，请修改启动配置后重启")
+                raise ValueError(f"作品库位置由 {label} 控制，请修改启动配置后重启")
             if self.jobs.has_active_jobs():
-                raise ValueError("有任务正在生成，完成后才能切换图库位置")
+                raise ValueError("有任务正在生成，完成后才能切换作品库位置")
             target = validate_output_directory(self.default_output_dir if reset else value)
             self.settings.set_output_dir(None if reset else target)
             self.gallery = Gallery(target)
             self.jobs = Jobs(self.gallery, self.settings)
+            self.agent.set_output_dir(target)
             self.storage_source = "default" if reset else "saved"
             return self.storage_snapshot()
 
@@ -2104,7 +2855,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def json_response(self, payload: object, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store"); self.send_header("X-Content-Type-Options", "nosniff"); self.end_headers(); self.wfile.write(body)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
 
     def preview_response(self, item_id: str) -> None:
         item = self.server.library.get(item_id)
@@ -2165,21 +2922,57 @@ class Handler(BaseHTTPRequestHandler):
             target = self.server.gallery.resolve_image(image_id)
             size = target.stat().st_size
             with target.open("rb") as handle:
-                mime = image_mime(handle.read(64), mimetypes.guess_type(target.name)[0] or "")
+                guessed = mimetypes.guess_type(target.name)[0] or ("video/mp4" if target.suffix.lower() == ".mp4" else "")
+                mime = media_mime(handle.read(64), guessed)
                 if mime == "application/octet-stream":
-                    raise ValueError("unsupported image format")
-                handle.seek(0)
-                self.send_response(HTTPStatus.OK)
+                    raise ValueError("unsupported media format")
+
+                range_header = self.headers.get("Range", "")
+                start, end = 0, size - 1
+                is_partial = False
+                if range_header.startswith("bytes=") and not download and size > 0:
+                    match = re.match(r"bytes=(\d*)-(\d*)", range_header)
+                    if match:
+                        s_raw, e_raw = match.groups()
+                        if not s_raw and e_raw:
+                            suffix_len = int(e_raw)
+                            if suffix_len > 0:
+                                start = max(0, size - suffix_len)
+                                end = size - 1
+                                is_partial = True
+                        elif s_raw:
+                            start = min(size - 1, int(s_raw))
+                            if e_raw:
+                                end = min(size - 1, int(e_raw))
+                            if start <= end:
+                                is_partial = True
+
+                length = max(0, end - start + 1) if size > 0 else 0
+                handle.seek(start)
+                self.send_response(HTTPStatus.PARTIAL_CONTENT if is_partial else HTTPStatus.OK)
                 self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(size))
+                self.send_header("Accept-Ranges", "bytes")
+                if is_partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "private, max-age=3600")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                if mime == "image/svg+xml":
+                    self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
                 if download:
-                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", target.name) or "image"
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", target.name) or "media"
                     self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
                 self.end_headers()
-                while chunk := handle.read(1024 * 1024):
+
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except (OSError, ValueError) as exc:
             self.send_error(HTTPStatus.NOT_FOUND, str(exc)[:200])
 
@@ -2191,7 +2984,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/zip")
             self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", f'attachment; filename="klong-gallery-{count}.zip"')
+            self.send_header("Content-Disposition", f'attachment; filename="klong-studio-{count}.zip"')
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
@@ -2206,8 +2999,36 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed_host():
             self.send_error(HTTPStatus.FORBIDDEN); return
         parsed_path = urlparse(self.path)
-        if parsed_path.path == "/favicon.ico":
-            self.send_response(HTTPStatus.NO_CONTENT); self.end_headers(); return
+        if parsed_path.path == "/api/health":
+            self.json_response({"ok": True, "version": current_version(), "mode": "local"}); return
+        if parsed_path.path == "/api/token":
+            sec_site = self.headers.get("Sec-Fetch-Site", "").lower()
+            origin = self.headers.get("Origin", "").lower()
+            if sec_site and sec_site not in {"same-origin", "none"}:
+                self.json_response({"error": "cross-site forbidden"}, HTTPStatus.FORBIDDEN); return
+            if origin and urlparse(origin).hostname not in {"127.0.0.1", "localhost", "::1"}:
+                self.json_response({"error": "origin forbidden"}, HTTPStatus.FORBIDDEN); return
+            self.json_response({"token": self.server.token}); return
+        if parsed_path.path == "/api/catalog":
+            self.json_response(self.server.catalog_snapshot(force=False)); return
+        if parsed_path.path == "/api/system/update":
+            try:
+                self.json_response(fetch_latest_tag())
+            except Exception as exc:
+                self.json_response({"error": str(exc)}, HTTPStatus.BAD_GATEWAY)
+            return
+        if parsed_path.path == "/api/agent/runtimes":
+            force = parse_qs(parsed_path.query).get("refresh", ["0"])[0] == "1"
+            self.json_response({
+                "runtimes": self.server.agent.list_runtimes(force=force),
+                "setup_prompts": self.server.agent.setup_prompts(),
+            }); return
+        if parsed_path.path == "/api/agent/sessions":
+            self.json_response(self.server.agent.list_sessions()); return
+        if parsed_path.path.startswith("/api/agent/sessions/"):
+            sid = parsed_path.path.rsplit("/", 1)[-1]
+            session = self.server.agent.get_session(sid)
+            self.json_response(session or {"error": "session not found"}, 200 if session else 404); return
         if parsed_path.path == "/api/library":
             self.json_response(self.server.library.snapshot()); return
         if parsed_path.path == "/api/settings":
@@ -2242,15 +3063,16 @@ class Handler(BaseHTTPRequestHandler):
                     int(query.get("limit", ["24"])[0]),
                     query.get("keyword", [""])[0],
                     query.get("sort", ["created_desc"])[0],
+                    query.get("media_type", ["all"])[0],
                 ))
             except (TypeError, ValueError) as exc:
                 self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
-        if parsed_path.path == "/api/gallery/image":
+        if parsed_path.path in {"/api/gallery/image", "/api/gallery/media"}:
             query = parse_qs(parsed_path.query)
             image_id = clean(query.get("id", [""])[0])
             if not image_id:
-                self.send_error(HTTPStatus.BAD_REQUEST, "missing image id"); return
+                self.send_error(HTTPStatus.BAD_REQUEST, "missing media id"); return
             self.gallery_image_response(
                 image_id,
                 query.get("download", ["0"])[0] == "1",
@@ -2258,12 +3080,17 @@ class Handler(BaseHTTPRequestHandler):
         if parsed_path.path == "/api/jobs":
             query = parse_qs(parsed_path.query)
             try:
-                self.json_response(self.server.jobs.history(int(query.get("limit", ["50"])[0])))
+                self.json_response(self.server.jobs.history(
+                    int(query.get("limit", ["50"])[0]),
+                    query.get("media_type", ["all"])[0],
+                ))
             except (TypeError, ValueError) as exc:
                 self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
         if parsed_path.path.startswith("/api/jobs/"):
             job = self.server.jobs.get(parsed_path.path.rsplit("/", 1)[-1]); self.json_response(job or {"error": "job not found"}, 200 if job else 404); return
+        if parsed_path.path.startswith("/api/"):
+            self.json_response({"error": "not found"}, 404); return
         path = "index.html" if parsed_path.path in {"/", "/index.html"} else parsed_path.path.lstrip("/")
         target = (ASSET_DIR / path).resolve()
         if ASSET_DIR.resolve() not in target.parents and target != ASSET_DIR.resolve():
@@ -2277,8 +3104,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        if not self.allowed_host() or not secrets.compare_digest(self.headers.get("X-Klong-Token", ""), self.server.token):
-            self.send_error(HTTPStatus.FORBIDDEN); return
+        if not self.allowed_host():
+            self.json_response({"error": "forbidden host", "code": "FORBIDDEN_HOST"}, HTTPStatus.FORBIDDEN); return
+        if not secrets.compare_digest(self.headers.get("X-Klong-Token", ""), self.server.token):
+            self.json_response({"error": "本地会话令牌已更新，正在同步，请重试", "code": "TOKEN_EXPIRED"}, HTTPStatus.FORBIDDEN); return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length > MAX_BODY_BYTES:
@@ -2290,6 +3119,32 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/refresh":
                 source_id = clean(payload.get("source_id"))
                 threading.Thread(target=self.server.library.sync, args=(source_id,), daemon=True).start(); self.json_response({"accepted": True, "source_id": source_id}); return
+            if path == "/api/catalog/sync":
+                self.json_response(self.server.catalog_snapshot(force=True)); return
+            if path == "/api/settings/keyring":
+                self.json_response(self.server.settings.set_keyring_options(payload)); return
+            if path == "/api/system/update":
+                if self.server.jobs.has_active_jobs() and not payload.get("force"):
+                    raise ValueError("当前有正在执行的生成任务，请等待任务完成后再一键更新")
+                self.json_response(perform_update(clean(payload.get("target_version")), schedule_restart=True)); return
+            if path == "/api/agent/runtimes":
+                self.server.settings.set_cli_agent_paths(payload)
+                self.json_response({
+                    "runtimes": self.server.agent.list_runtimes(force=True),
+                    "setup_prompts": self.server.agent.setup_prompts(),
+                }); return
+            if path == "/api/agent/runtimes/install":
+                self.json_response(self.server.agent.install_runtime(clean(payload.get("engine")))); return
+            if path == "/api/agent/chat":
+                self.json_response(self.server.agent.send_message(payload), 202); return
+            agent_act = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]{1,80})/(delete|cancel|approve)", path)
+            if agent_act:
+                sid, act = agent_act.groups()
+                if act == "approve":
+                    self.json_response(self.server.agent.approve_tool_call(sid, payload)); return
+                if act == "cancel":
+                    self.json_response(self.server.agent.cancel_session(sid)); return
+                self.json_response(self.server.agent.delete_session(sid)); return
             if path == "/api/settings":
                 self.json_response(self.server.settings.save(payload)); return
             if path == "/api/settings/test":
@@ -2318,10 +3173,26 @@ class Handler(BaseHTTPRequestHandler):
                     self.json_response(self.server.settings.delete(connection_id)); return
                 self.json_response(self.server.settings.update(connection_id, payload)); return
             if path == "/api/jobs":
-                self.json_response(self.server.create_job(payload), 202); return
+                created_job = self.server.create_job(payload)
+                if payload.get("session_id") and payload.get("replace_job_id"):
+                    self.server.agent.replace_session_job(
+                        str(payload.get("session_id")),
+                        str(payload.get("replace_job_id")),
+                        created_job,
+                    )
+                self.json_response(created_job, 202); return
             job_delete_match = re.fullmatch(r"/api/jobs/([A-Za-z0-9_-]{1,80})/delete", path)
             if job_delete_match:
                 self.json_response(self.server.jobs.delete_history(job_delete_match.group(1))); return
+            if path == "/api/gallery/upload":
+                self.json_response(
+                    self.server.gallery.save_uploaded_image(
+                        str(payload.get("data_url") or ""),
+                        clean(payload.get("name")),
+                    ),
+                    HTTPStatus.CREATED,
+                )
+                return
             if path == "/api/gallery/action":
                 self.json_response(self.server.gallery.action(payload)); return
             if path == "/api/gallery/archive":
@@ -2360,21 +3231,22 @@ def main() -> int:
         settings,
         gallery,
         jobs,
-        secrets.token_urlsafe(24),
+        load_or_create_studio_token(),
         storage_state,
     )
+    threading.Thread(target=server.catalog_snapshot, kwargs={"force": False}, daemon=True).start()
     if not library.items or args.refresh or library.needs_registry_sync():
         threading.Thread(target=library.sync, daemon=True).start()
     url = f"http://{args.host}:{server.server_address[1]}"
-    print(f"小恐龙图像工作台: {url}")
-    print(f"Prompt cache: {CACHE_PATH}")
-    print(f"Generated images: {jobs.output_dir}")
+    print(f"小恐龙创作工作台: {url}", flush=True)
+    print(f"Prompt cache: {CACHE_PATH}", flush=True)
+    print(f"Studio assets: {jobs.output_dir}", flush=True)
     if not args.no_browser:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n正在关闭小恐龙图像工作台。")
+        print("\n正在关闭小恐龙创作工作台。")
     finally:
         server.server_close()
     return 0

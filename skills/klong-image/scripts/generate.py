@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Generate an image through the 小恐龙 OpenAI-compatible or Gemini API."""
+"""Generate images through Klong OpenAI Images, Gemini Native, or Media2API unified protocol."""
 
 from __future__ import annotations
 
 import argparse
 import base64
 import binascii
+import http.client
 import json
 import os
 import random
 import re
 import secrets
+import ssl
 import struct
 import sys
 import threading
@@ -20,43 +22,63 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
-from connection_store import resolve_cli_connection, resolve_output_directory, validate_base_url
+from connection_store import DEFAULT_BASE_URL, resolve_cli_connection, resolve_output_directory, validate_base_url
 from generation_manifest import now_iso, record_generation_manifest, validate_job_id
 from image_sizes import constrain_image_size
+from pricing_catalog import classify_models_for_connection, fallback_image_protocol, resolve_model_info
 
 
 MODEL_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,119}$")
 GEMINI_RATIOS = {
     "1:1", "2:3", "3:2", "3:4", "4:3", "5:4", "4:5", "9:16", "16:9", "21:9",
-    "8:1", "4:1", "1:4", "1:8",
+    "3:1", "1:3", "8:1", "4:1", "1:4", "1:8",
 }
 QUALITY_OPTIONS = {
-    "gpt-image-2-high": {"medium", "high"},
-    "gpt-image-2.5-flare": {"low", "medium", "high", "xhigh", "max"},
-    "gpt-image-2.5-sunburst": {"low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2": {"auto", "low", "medium", "high"},
+    "gpt-image-2-1k": {"auto", "low", "medium", "high"},
+    "gpt-image-2-exact": {"auto", "low", "medium", "high"},
+    "gpt-image-2-high": {"auto", "medium", "high"},
+    "gpt-image-2.5": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.5-1k": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.5-exact": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.5-flare": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.5-sunburst": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.5-flare-open": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.5-sunburst-open": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6-1k": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6-exact": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6-flare": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6-sunburst": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6-flare-open": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "gpt-image-2.6-sunburst-open": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "seedream-5.5": {"auto", "high"},
+    "seedream-5.5-b": {"auto", "high"},
+    "seedream-5.0-pro": {"auto", "high"},
 }
 DEFAULT_OPENAI_MODEL = "gpt-image-2"
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_INPUT_BYTES = 20 * 1024 * 1024
-MAX_INPUT_IMAGES = 5
-USER_AGENT = "klong-image-skill/0.1"
+MAX_INPUT_IMAGES = 16
+USER_AGENT = "klong-studio-skill/1.0"
 DEFAULT_OUTPUT_DIR = Path(resolve_output_directory()["path"])
+MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)>?\s*\)", re.IGNORECASE)
+BARE_HTTPS_URL_RE = re.compile(r"(https?://[^\s<>\"')]+)", re.IGNORECASE)
 
 
-def image_model_protocol(value: object) -> str | None:
-    """Infer the documented image transport without a brittle model allowlist."""
-    model = str(value or "").strip().lower()
-    if not MODEL_ID_PATTERN.fullmatch(model):
+def image_model_protocol(value: object, base_url: str = DEFAULT_BASE_URL) -> str | None:
+    """Resolve the image transport via /api/pricing catalog first, then family rules."""
+    model = str(value or "").strip()
+    if not MODEL_ID_PATTERN.fullmatch(model.lower()):
         return None
-    if model.startswith("gpt-image-") and "-codex" not in model:
-        return "openai"
-    if model.startswith("nano-banana"):
-        return "openai"
-    if model.startswith("gemini-") and "image" in model:
-        return "gemini"
-    return None
+    info = resolve_model_info(model, base_url)
+    if info and info.get("kind") == "image":
+        proto = str(info.get("protocol") or "")
+        if proto in {"openai", "gemini"}:
+            return proto
+    return fallback_image_protocol(model)
 
 
 def is_exact_image_model(value: object) -> bool:
@@ -65,7 +87,7 @@ def is_exact_image_model(value: object) -> bool:
 
 
 def is_nano_banana_model(value: object) -> bool:
-    return str(value or "").strip().lower().startswith("nano-banana")
+    return str(value or "").strip().lower().startswith(("nano-banana", "nana-banana"))
 
 
 def api_endpoint(base_url: str, path: str) -> str:
@@ -76,6 +98,14 @@ def api_endpoint(base_url: str, path: str) -> str:
 
 class TransientError(RuntimeError):
     """A temporary upstream failure that may succeed when retried."""
+
+
+def _ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ignore_eof = getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    if ignore_eof:
+        ctx.options |= ignore_eof
+    return ctx
 
 
 class ImageTaskError(RuntimeError):
@@ -91,13 +121,13 @@ class ProgressReporter:
         self.total = total
         self.interval = interval
         self.started_at = time.monotonic()
-        self.active = set()
+        self.active: set[int] = set()
         self.succeeded = 0
         self.failed = 0
-        self.messages = []
+        self.messages: list[str] = []
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.thread = None
+        self.thread: threading.Thread | None = None
 
     def emit(self, message: str) -> None:
         with self.lock:
@@ -172,7 +202,6 @@ def read_limited(stream: BinaryIO, limit: int = MAX_RESPONSE_BYTES) -> bytes:
 
 
 def decode_response_text(content: bytes, headers: object | None = None) -> str:
-    """Decode API text while tolerating Chinese upstreams that omit or mislabel charset."""
     if not content:
         return ""
     encodings: list[str] = []
@@ -209,6 +238,14 @@ def decode_response_text(content: bytes, headers: object | None = None) -> str:
     return min(decoded_candidates, key=lambda value: value.count("\ufffd"), default=content.decode("utf-8", errors="replace"))
 
 
+def _is_svg_bytes(content: bytes) -> bool:
+    head = content[:2048].lstrip()
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:].lstrip()
+    low = head.lower()
+    return low.startswith(b"<svg") or (low.startswith(b"<?xml") and b"<svg" in low)
+
+
 def validate_image(content: bytes) -> None:
     signatures = (
         b"\x89PNG\r\n\x1a\n",
@@ -217,8 +254,8 @@ def validate_image(content: bytes) -> None:
         b"GIF89a",
     )
     is_webp = len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
-    if not is_webp and not any(content.startswith(signature) for signature in signatures):
-        raise RuntimeError("The API response is not a supported PNG, JPEG, GIF, or WebP image")
+    if not is_webp and not _is_svg_bytes(content) and not any(content.startswith(signature) for signature in signatures):
+        raise RuntimeError("The API response is not a supported PNG, JPEG, GIF, WebP, or SVG image")
 
 
 def output_image_mime(content: bytes, fallback: str = "") -> str:
@@ -230,6 +267,8 @@ def output_image_mime(content: bytes, fallback: str = "") -> str:
         return "image/gif"
     if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
         return "image/webp"
+    if _is_svg_bytes(content):
+        return "image/svg+xml"
     normalized = str(fallback or "").split(";", 1)[0].strip().lower()
     return normalized if normalized.startswith("image/") else "application/octet-stream"
 
@@ -239,6 +278,7 @@ def image_extension(mime_type: str) -> str:
         "image/jpeg": ".jpg",
         "image/webp": ".webp",
         "image/gif": ".gif",
+        "image/svg+xml": ".svg",
     }.get(str(mime_type).split(";", 1)[0].lower(), ".png")
 
 
@@ -284,7 +324,11 @@ def image_dimensions(content: bytes) -> tuple[int | None, int | None]:
     return None, None
 
 
-def multipart_body(fields: dict[str, str], images: list[tuple[str, bytes, str]]) -> tuple[bytes, str]:
+def multipart_body(
+    fields: dict[str, str],
+    images: list[tuple[str, bytes, str]],
+    extra_files: list[tuple[str, str, bytes, str]] | None = None,
+) -> tuple[bytes, str]:
     boundary = f"klong-{secrets.token_hex(16)}"
     chunks = []
     for name, value in fields.items():
@@ -295,6 +339,13 @@ def multipart_body(fields: dict[str, str], images: list[tuple[str, bytes, str]])
         safe_filename = filename.replace('"', "_").replace("\r", "_").replace("\n", "_")
         chunks.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{safe_filename}"\r\n'
+            f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
+        )
+        chunks.extend((content, b"\r\n"))
+    for field_name, filename, content, mime_type in (extra_files or []):
+        safe_filename = filename.replace('"', "_").replace("\r", "_").replace("\n", "_")
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{safe_filename}"\r\n'
             f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
         )
         chunks.extend((content, b"\r\n"))
@@ -309,12 +360,13 @@ def request_multipart(url: str, api_key: str, body: bytes, boundary: str, timeou
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Connection": "close",
             "User-Agent": USER_AGENT,
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
             return json.loads(decode_response_text(read_limited(response), response.headers))
     except urllib.error.HTTPError as exc:
         detail = decode_response_text(exc.read(4096), exc.headers)
@@ -322,15 +374,21 @@ def request_multipart(url: str, api_key: str, body: bytes, boundary: str, timeou
         if exc.code == 429 or 500 <= exc.code <= 599:
             raise TransientError(error) from exc
         raise RuntimeError(error) from exc
-    except urllib.error.URLError as exc:
-        raise TransientError(f"Network error: {exc.reason}") from exc
+    except (urllib.error.URLError, ssl.SSLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise TransientError(f"Network error: {reason}") from exc
 
 
 def request_json(url: str, headers: dict[str, str], payload: dict | None, timeout: int) -> dict | list:
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **headers}, method="GET" if data is None else "POST")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={"User-Agent": USER_AGENT, "Connection": "close", **headers},
+        method="GET" if data is None else "POST",
+    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
             return json.loads(decode_response_text(read_limited(response), response.headers))
     except urllib.error.HTTPError as exc:
         detail = decode_response_text(exc.read(4096), exc.headers)
@@ -338,11 +396,12 @@ def request_json(url: str, headers: dict[str, str], payload: dict | None, timeou
         if exc.code == 429 or 500 <= exc.code <= 599:
             raise TransientError(error) from exc
         raise RuntimeError(error) from exc
-    except urllib.error.URLError as exc:
-        raise TransientError(f"Network error: {exc.reason}") from exc
+    except (urllib.error.URLError, ssl.SSLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise TransientError(f"Network error: {reason}") from exc
 
 
-def list_models(base_url: str, api_key: str, timeout: int) -> list[str]:
+def fetch_raw_models(base_url: str, api_key: str, timeout: int) -> list[str]:
     result = request_json(
         api_endpoint(base_url, "/v1/models"),
         {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
@@ -366,40 +425,67 @@ def list_models(base_url: str, api_key: str, timeout: int) -> list[str]:
     for item in raw_models:
         model = item if isinstance(item, str) else item.get("id") if isinstance(item, dict) else ""
         model = str(model or "").strip()
-        if model and model not in seen and image_model_protocol(model):
+        if model and model not in seen:
             seen.add(model)
             models.append(model)
     return models
 
 
+def list_models_bundle(base_url: str, api_key: str, timeout: int) -> dict[str, Any]:
+    raw_ids = fetch_raw_models(base_url, api_key, timeout)
+    classified = classify_models_for_connection(raw_ids, base_url)
+    return {
+        "models": classified["image_models"],
+        "video_models": classified["video_models"],
+        "chat_models": classified["chat_models"],
+        "all_models": classified["all_models"],
+        "detected_groups": classified["detected_groups"],
+    }
+
+
+def list_models(base_url: str, api_key: str, timeout: int) -> list[str]:
+    return list_models_bundle(base_url, api_key, timeout)["models"]
+
+
 def check_model(base_url: str, api_key: str, model: str, protocol: str, timeout: int) -> None:
-    available = set(list_models(base_url, api_key, timeout))
+    bundle = list_models_bundle(base_url, api_key, timeout)
+    available = set(bundle["models"]) | set(bundle["all_models"])
     if model not in available:
         raise RuntimeError(f"Model is not available to this key: {model}")
     print(json.dumps({"available": True, "model": model, "protocol": protocol}, ensure_ascii=False))
 
 
-def download_image_url(image_url: object, timeout: int) -> tuple[bytes, str]:
+def download_image_url(image_url: object, timeout: int, *, download_retries: int = 4) -> tuple[bytes, str, str]:
+    """Download a generated image URL with isolated retries so upstream billing is never repeated."""
     url = str(image_url or "").strip()
     if not url.lower().startswith(("https://", "http://")):
         raise RuntimeError("The API returned an unsupported image URL")
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return read_limited(response), response.headers.get_content_type()
-    except urllib.error.HTTPError as exc:
-        if exc.code == 429 or 500 <= exc.code <= 599:
-            raise TransientError(f"Image download returned HTTP {exc.code}") from exc
-        raise RuntimeError(f"Image download returned HTTP {exc.code}") from exc
-    except urllib.error.URLError as exc:
-        raise TransientError(f"Image download failed: {exc.reason}") from exc
+    ctx = _ssl_context()
+    last_error: Exception | None = None
+    for attempt in range(max(1, download_retries)):
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Connection": "close"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout, context=ctx) as response:
+                return read_limited(response), response.headers.get_content_type(), url
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code not in {408, 429} and not (500 <= exc.code <= 599):
+                raise RuntimeError(f"Image download returned HTTP {exc.code}") from exc
+        except (urllib.error.URLError, ssl.SSLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+            last_error = exc
+        if attempt + 1 < download_retries:
+            time.sleep(1.5 * (2**attempt))
+    raise RuntimeError(f"Image URL download failed after {download_retries} attempts: {last_error}")
 
 
 def decode_base64_image(value: object, source: str) -> bytes:
     if not isinstance(value, str) or not value:
         raise RuntimeError(f"{source} was not a non-empty Base64 string")
+    cleaned = re.sub(r"\s+", "", value)
+    if cleaned.startswith("data:") and "," in cleaned:
+        cleaned = cleaned.split(",", 1)[1]
     try:
-        content = base64.b64decode(value, validate=True)
+        content = base64.b64decode(cleaned, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise RuntimeError(f"{source} contained invalid Base64 image data") from exc
     if not content:
@@ -407,33 +493,43 @@ def decode_base64_image(value: object, source: str) -> bytes:
     return content
 
 
-def generate_openai(base_url: str, api_key: str, args: argparse.Namespace) -> tuple[bytes, str]:
-    if args.input_image_bytes:
-        fields = {"model": args.model, "prompt": args.prompt, "n": "1"}
-        if args.size:
-            fields["size"] = args.size
-        if args.quality:
-            fields["quality"] = args.quality
-        images = [
-            (path.name, content, mime_type)
-            for path, content, mime_type in zip(
-                args.input_image_paths, args.input_image_bytes, args.input_image_mimes, strict=True
-            )
-        ]
-        body, boundary = multipart_body(fields, images)
-        result = request_multipart(api_endpoint(base_url, "/v1/images/edits"), api_key, body, boundary, args.timeout)
-    else:
-        payload = {"model": args.model, "prompt": args.prompt, "n": 1}
-        if args.size:
-            payload["size"] = args.size
-        if args.quality:
-            payload["quality"] = args.quality
-        result = request_json(
-            api_endpoint(base_url, "/v1/images/generations"),
-            {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            payload,
-            args.timeout,
-        )
+def generate_m2a(base_url: str, api_key: str, args: argparse.Namespace) -> tuple[bytes, str, str]:
+    """Call /v1/images/generations with X-Media2API-Protocol: MEDIA2API unified extension contract."""
+    payload: dict[str, Any] = {"model": args.model, "prompt": args.prompt, "n": 1}
+    if args.size:
+        payload["size"] = args.size
+    if args.aspect_ratio:
+        payload["aspect_ratio"] = args.aspect_ratio
+    if args.image_size:
+        payload["image_size"] = args.image_size
+    if args.quality:
+        payload["quality"] = args.quality
+    if args.output_format and args.output_format != "auto":
+        payload["output_format"] = args.output_format
+    if args.delivery == "url":
+        payload["response_format"] = "url"
+    elif args.delivery == "b64":
+        payload["response_format"] = "b64_json"
+    if args.input_image_bytes or args.input_image_urls:
+        refs: list[str] = list(args.input_image_urls)
+        for content, mime_type in zip(args.input_image_bytes, args.input_image_mimes, strict=True):
+            refs.append(f"data:{mime_type};base64,{base64.b64encode(content).decode('ascii')}")
+        payload["reference_images"] = refs
+
+    result = request_json(
+        api_endpoint(base_url, "/v1/images/generations"),
+        {
+            "Authorization": f"Bearer {api_key}",
+            "X-Media2API-Protocol": "MEDIA2API",
+            "Content-Type": "application/json",
+        },
+        payload,
+        args.timeout,
+    )
+    return _extract_openai_image_result(result, args.timeout)
+
+
+def _extract_openai_image_result(result: object, timeout: int) -> tuple[bytes, str, str]:
     if not isinstance(result, dict):
         raise RuntimeError("OpenAI-compatible response was not a JSON object")
     items = result.get("data")
@@ -444,43 +540,87 @@ def generate_openai(base_url: str, api_key: str, args: argparse.Namespace) -> tu
         raise RuntimeError("OpenAI-compatible response data[0] was not an object")
     if item.get("b64_json"):
         content = decode_base64_image(item["b64_json"], "OpenAI-compatible response data[0].b64_json")
-        return content, output_image_mime(content, "image/png")
+        return content, output_image_mime(content, "image/png"), str(item.get("url") or "")
     if item.get("url"):
-        return download_image_url(item["url"], args.timeout)
+        return download_image_url(item["url"], timeout)
     raise RuntimeError("OpenAI-compatible response contained neither b64_json nor url")
 
 
-def generate_gemini(base_url: str, api_key: str, args: argparse.Namespace) -> tuple[bytes, str]:
-    request_parts = [{"text": args.prompt}]
-    for content, mime_type in zip(args.input_image_bytes, args.input_image_mimes, strict=True):
-        request_parts.append({
-            "inlineData": {
-                "mimeType": mime_type,
-                "data": base64.b64encode(content).decode("ascii"),
-            }
-        })
-    generation_config = {"responseModalities": ["IMAGE"]}
-    image_config = {}
-    if args.aspect_ratio:
-        image_config["aspectRatio"] = args.aspect_ratio
-    if args.image_size:
-        image_config["imageSize"] = args.image_size
-    if image_config:
-        generation_config["imageConfig"] = image_config
-    payload = {
-        "contents": [{"role": "user", "parts": request_parts}],
-        "generationConfig": generation_config,
-    }
-    result = request_json(
-        api_endpoint(base_url, f"/v1beta/models/{args.model}:generateContent"),
-        {"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        payload,
-        args.timeout,
-    )
-    if not isinstance(result, dict):
-        raise RuntimeError("Gemini response was not a JSON object")
+def generate_openai(base_url: str, api_key: str, args: argparse.Namespace) -> tuple[bytes, str, str]:
+    if args.input_image_bytes:
+        fields = {"model": args.model, "prompt": args.prompt, "n": "1"}
+        if args.size:
+            fields["size"] = args.size
+        else:
+            if args.aspect_ratio:
+                fields["aspect_ratio"] = args.aspect_ratio
+            if args.image_size:
+                fields["image_size"] = args.image_size
+        if args.quality and args.quality != "auto":
+            fields["quality"] = args.quality
+        if args.output_format and args.output_format != "auto":
+            fields["output_format"] = args.output_format
+            if args.output_format == "gif":
+                if getattr(args, "frame_count", None):
+                    fields["frame_count"] = str(args.frame_count)
+                if getattr(args, "frame_duration_ms", None):
+                    fields["frame_duration_ms"] = str(args.frame_duration_ms)
+                if getattr(args, "gif_only", False):
+                    fields["gif_only"] = "true"
+        if args.delivery == "url":
+            fields["response_format"] = "url"
+        elif args.delivery == "b64":
+            fields["response_format"] = "b64_json"
+        images = [
+            (path.name, content, mime_type)
+            for path, content, mime_type in zip(
+                args.input_image_paths, args.input_image_bytes, args.input_image_mimes, strict=True
+            )
+        ]
+        extra_files: list[tuple[str, str, bytes, str]] = []
+        if getattr(args, "mask_bytes", None) and args.output_format not in {"gif", "svg"}:
+            extra_files.append(("mask", "mask.png", args.mask_bytes, getattr(args, "mask_mime", "image/png")))
+        body, boundary = multipart_body(fields, images, extra_files)
+        result = request_multipart(api_endpoint(base_url, "/v1/images/edits"), api_key, body, boundary, args.timeout)
+    else:
+        payload: dict[str, Any] = {"model": args.model, "prompt": args.prompt, "n": 1}
+        if args.size:
+            payload["size"] = args.size
+        else:
+            if args.aspect_ratio:
+                payload["aspect_ratio"] = args.aspect_ratio
+            if args.image_size:
+                payload["image_size"] = args.image_size
+        if args.quality and args.quality != "auto":
+            payload["quality"] = args.quality
+        if args.output_format and args.output_format != "auto":
+            payload["output_format"] = args.output_format
+            if args.output_format == "gif":
+                if getattr(args, "frame_count", None):
+                    payload["frame_count"] = int(args.frame_count)
+                if getattr(args, "frame_duration_ms", None):
+                    payload["frame_duration_ms"] = int(args.frame_duration_ms)
+                if getattr(args, "gif_only", False):
+                    payload["gif_only"] = True
+        if args.delivery == "url":
+            payload["response_format"] = "url"
+        elif args.delivery == "b64":
+            payload["response_format"] = "b64_json"
+        if args.input_image_urls:
+            payload["image"] = args.input_image_urls[0] if len(args.input_image_urls) == 1 else args.input_image_urls
+        result = request_json(
+            api_endpoint(base_url, "/v1/images/generations"),
+            {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            payload,
+            args.timeout,
+        )
+    return _extract_openai_image_result(result, args.timeout)
+
+
+def extract_gemini_media_candidates(result: dict[str, Any]) -> list[dict[str, str]]:
+    """3-tier deduplicated Gemini image parser aligned with docs.klong.lat/docs/image/gemini."""
     candidates = result.get("candidates")
-    parts: list[dict] = []
+    parts: list[dict[str, Any]] = []
     if isinstance(candidates, list):
         for candidate in candidates:
             content = candidate.get("content") if isinstance(candidate, dict) else None
@@ -488,32 +628,126 @@ def generate_gemini(base_url: str, api_key: str, args: argparse.Namespace) -> tu
             if isinstance(candidate_parts, list):
                 parts.extend(part for part in candidate_parts if isinstance(part, dict))
 
+    structured: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    # Tier 1: Structured file_data / fileData & inline_data / inlineData
     for part in parts:
         file_data = part.get("fileData") or part.get("file_data")
         if isinstance(file_data, dict):
-            image_url = file_data.get("fileUri") or file_data.get("file_uri")
-            if image_url:
-                return download_image_url(image_url, args.timeout)
-
-    markdown_image = re.compile(r"!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)>?\s*\)", re.IGNORECASE)
-    for part in parts:
-        text = part.get("text")
-        match = markdown_image.search(text) if isinstance(text, str) else None
-        if match:
-            return download_image_url(match.group(1), args.timeout)
-
-    for part in parts:
+            image_url = str(file_data.get("fileUri") or file_data.get("file_uri") or "").strip()
+            if image_url.lower().startswith(("https://", "http://")) and image_url not in seen_urls:
+                seen_urls.add(image_url)
+                structured.append({
+                    "kind": "url",
+                    "url": image_url,
+                    "mime_type": str(file_data.get("mimeType") or file_data.get("mime_type") or ""),
+                })
         inline = part.get("inlineData") or part.get("inline_data")
         if isinstance(inline, dict) and inline.get("data"):
-            content = decode_base64_image(inline["data"], "Gemini inline image data")
-            return content, inline.get("mimeType") or inline.get("mime_type") or "image/png"
-    raise RuntimeError("Gemini response did not contain a file URL, Markdown image URL, or inline image data")
+            structured.append({
+                "kind": "inline",
+                "data": str(inline["data"]),
+                "mime_type": str(inline.get("mimeType") or inline.get("mime_type") or "image/png"),
+            })
+
+    if structured:
+        return structured
+
+    # Tier 2 & 3: Fallback to Markdown image links or bare URLs in text parts (with URL deduplication)
+    text_urls: list[dict[str, str]] = []
+    for part in parts:
+        text = part.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        for match in MARKDOWN_IMAGE_RE.finditer(text):
+            url = match.group(1).strip()
+            if url not in seen_urls:
+                seen_urls.add(url)
+                text_urls.append({"kind": "url", "url": url, "mime_type": ""})
+        if not text_urls:
+            for match in BARE_HTTPS_URL_RE.finditer(text):
+                url = match.group(1).rstrip(".,;]")
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    text_urls.append({"kind": "url", "url": url, "mime_type": ""})
+    return text_urls
+
+
+def generate_gemini(base_url: str, api_key: str, args: argparse.Namespace) -> tuple[bytes, str, str]:
+    request_parts: list[dict[str, Any]] = [{"text": args.prompt}]
+    for remote_ref in args.input_image_urls:
+        request_parts.append({
+            "file_data": {
+                "file_uri": remote_ref,
+            }
+        })
+    for content, mime_type in zip(args.input_image_bytes, args.input_image_mimes, strict=True):
+        request_parts.append({
+            "inlineData": {
+                "mimeType": mime_type,
+                "data": base64.b64encode(content).decode("ascii"),
+            }
+        })
+
+    generation_config: dict[str, Any] = {}
+    if args.delivery == "url":
+        generation_config["responseModalities"] = ["TEXT"]
+    elif args.delivery == "b64":
+        generation_config["responseModalities"] = ["IMAGE"]
+    # When args.delivery == "auto", omit responseModalities so Klong's group default/forced policy applies cleanly.
+
+    image_config: dict[str, str] = {}
+    if args.aspect_ratio:
+        image_config["aspectRatio"] = args.aspect_ratio
+    if args.image_size:
+        image_config["imageSize"] = args.image_size
+    if image_config:
+        generation_config["imageConfig"] = image_config
+
+    payload: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": request_parts}],
+    }
+    if generation_config:
+        payload["generationConfig"] = generation_config
+    if args.output_format and args.output_format != "auto":
+        payload["output_format"] = "jpeg" if args.output_format == "jpg" else args.output_format
+
+    is_google_official = "googleapis.com" in base_url.lower()
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    if not is_google_official:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    result = request_json(
+        api_endpoint(base_url, f"/v1beta/models/{args.model}:generateContent"),
+        headers,
+        payload,
+        args.timeout,
+    )
+    if not isinstance(result, dict):
+        raise RuntimeError("Gemini response was not a JSON object")
+
+    extracted = extract_gemini_media_candidates(result)
+    if not extracted:
+        raise RuntimeError("Gemini response did not contain a file_data URL, text URL, or inline_data image")
+
+    first = extracted[0]
+    if first["kind"] == "url":
+        return download_image_url(first["url"], args.timeout)
+    content = decode_base64_image(first["data"], "Gemini inline image data")
+    return content, first["mime_type"] or "image/png", ""
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help=f"Model ID. Defaults to {DEFAULT_OPENAI_MODEL}.")
-    parser.add_argument("--protocol", choices=("auto", "openai", "gemini"), default="auto")
+    parser.add_argument("--protocol", choices=("auto", "openai", "gemini", "m2a"), default="auto")
+    parser.add_argument("--delivery", choices=("auto", "url", "b64"), default="auto", help="Preferred delivery mode.")
+    parser.add_argument("--output-format", choices=("auto", "png", "jpeg", "webp", "gif", "svg"), default="auto", help="Preferred image encoding.")
+    parser.add_argument("--frame-count", type=int, help="Optional GIF frame count (2-64) for GPT Image 2.6 GIF output.")
+    parser.add_argument("--frame-duration-ms", type=int, help="Optional GIF frame duration in ms (20-2000) for GPT Image 2.6 GIF output.")
+    parser.add_argument("--gif-only", action="store_true", help="Return only the GIF file without static frame images.")
+    parser.add_argument("--mask", help="Optional mask PNG file path for GPT Image edits.")
     parser.add_argument("--prompt", help="Image prompt. Required unless --check or --list-models is used.")
     parser.add_argument(
         "--output",
@@ -533,8 +767,8 @@ def parse_args() -> argparse.Namespace:
         "--input-image",
         action="append",
         default=[],
-        metavar="PATH",
-        help=f"PNG, JPEG, or WebP reference image; repeat up to {MAX_INPUT_IMAGES} times.",
+        metavar="PATH_OR_URL",
+        help=f"PNG, JPEG, or WebP reference file or HTTPS URL; repeat up to {MAX_INPUT_IMAGES} times.",
     )
     parser.add_argument(
         "--size",
@@ -542,11 +776,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--quality",
-        choices=("low", "medium", "high", "xhigh", "max"),
-        help="Quality for gpt-image-2-high or official GPT Image 2.5 Flare/Sunburst routes.",
+        choices=("auto", "low", "medium", "high", "xhigh", "max", "standard", "hd"),
+        help="Quality preference for GPT Image or Seedream routes.",
     )
-    parser.add_argument("--aspect-ratio", choices=sorted(GEMINI_RATIOS), help="Gemini native aspect ratio.")
-    parser.add_argument("--image-size", choices=("1K", "2K", "4K"), help="Gemini native resolution tier.")
+    parser.add_argument("--aspect-ratio", choices=sorted(GEMINI_RATIOS), help="Aspect ratio (Gemini or M2A).")
+    parser.add_argument("--image-size", choices=("1K", "2K", "4K"), help="Resolution tier (Gemini or M2A).")
     parser.add_argument("--base-url", help="Override the API base URL from the active connection.")
     parser.add_argument("--timeout", type=int, help="Request timeout in seconds. Defaults to 600.")
     parser.add_argument("--count", type=int, default=1, help="Number of images to generate (1-100).")
@@ -554,7 +788,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retries", type=int, default=0, help="Retries after a transient failure (0-5); defaults to 0 to avoid duplicate billing.")
     parser.add_argument("--retry-delay", type=float, default=3, help="Initial retry delay in seconds (0-60).")
     parser.add_argument("--check", action="store_true", help="Check model access without generating an image.")
-    parser.add_argument("--list-models", action="store_true", help="List model IDs visible to the current key.")
+    parser.add_argument("--list-models", action="store_true", help="List model IDs and detected groups visible to the current key.")
     parser.add_argument("--no-progress", action="store_true", help="Suppress human-readable progress on stderr.")
     args = parser.parse_args()
     if not args.output:
@@ -582,8 +816,13 @@ def parse_args() -> argparse.Namespace:
     args.input_image_paths = []
     args.input_image_bytes = []
     args.input_image_mimes = []
+    args.input_image_urls = []
     for input_image in args.input_image:
-        path = Path(input_image).expanduser().resolve()
+        raw_ref = str(input_image or "").strip()
+        if raw_ref.lower().startswith(("https://", "http://")):
+            args.input_image_urls.append(raw_ref)
+            continue
+        path = Path(raw_ref).expanduser().resolve()
         if not path.is_file():
             parser.error(f"--input-image does not exist or is not a file: {path}")
         if path.stat().st_size > MAX_INPUT_BYTES:
@@ -596,10 +835,25 @@ def parse_args() -> argparse.Namespace:
         args.input_image_paths.append(path)
         args.input_image_bytes.append(content)
         args.input_image_mimes.append(mime_type)
+    args.mask_bytes = None
+    args.mask_mime = "image/png"
+    if getattr(args, "mask", None):
+        mpath = Path(str(args.mask)).expanduser().resolve()
+        if not mpath.is_file():
+            parser.error(f"--mask does not exist: {mpath}")
+        if mpath.stat().st_size > MAX_INPUT_BYTES:
+            parser.error(f"--mask must not exceed {MAX_INPUT_BYTES // (1024 * 1024)} MiB")
+        try:
+            mbytes = mpath.read_bytes()
+            mmime = input_image_mime(mbytes)
+        except (OSError, RuntimeError) as exc:
+            parser.error(str(exc))
+        args.mask_bytes = mbytes
+        args.mask_mime = mmime
     return args
 
 
-def configure_runtime(args: argparse.Namespace, connection: dict[str, str]) -> None:
+def configure_runtime(args: argparse.Namespace, connection: dict[str, Any]) -> None:
     args.base_url = validate_base_url(args.base_url or connection.get("base_url"))
     args.connection_id = args.connection_id or connection.get("id") or ""
     args.connection_name = args.connection_name or connection.get("name") or ""
@@ -609,20 +863,27 @@ def configure_runtime(args: argparse.Namespace, connection: dict[str, str]) -> N
         return
 
     args.model = args.model or connection.get("default_model") or DEFAULT_OPENAI_MODEL
-    expected_protocol = image_model_protocol(args.model)
-    if not expected_protocol:
-        raise ValueError(f"Model is not recognized as an image model by this Skill: {args.model}")
-    if args.protocol == "auto":
-        args.protocol = expected_protocol
-    elif args.protocol != expected_protocol:
-        raise ValueError(f"{args.model} requires the {expected_protocol} protocol")
-    if args.protocol == "gemini" and args.size:
-        raise ValueError("--size is only supported for OpenAI-compatible models; use --aspect-ratio and --image-size for Gemini")
-    if args.protocol != "gemini" and (args.aspect_ratio or args.image_size):
-        raise ValueError("--aspect-ratio and --image-size are only supported for Gemini models")
+    if connection.get("m2a_protocol") and args.protocol == "auto":
+        args.protocol = "m2a"
+
+    expected_protocol = image_model_protocol(args.model, args.base_url)
+    if args.protocol == "m2a":
+        pass
+    else:
+        if not expected_protocol:
+            raise ValueError(f"Model is not recognized as an image model by this Skill: {args.model}")
+        if args.protocol == "auto":
+            args.protocol = expected_protocol
+        elif args.protocol != expected_protocol:
+            raise ValueError(f"{args.model} requires the {expected_protocol} protocol")
+        if args.protocol == "gemini" and args.size:
+            raise ValueError("--size is only supported for OpenAI/M2A models; use --aspect-ratio and --image-size for Gemini")
+        if args.protocol == "openai" and (args.aspect_ratio or args.image_size):
+            raise ValueError("--aspect-ratio and --image-size are only supported for Gemini or M2A models")
+
     quality_options = QUALITY_OPTIONS.get(args.model.lower(), set())
-    if args.quality and args.quality not in quality_options:
-        supported = ", ".join(sorted(quality_options)) if quality_options else "none"
+    if args.quality and quality_options and args.quality not in quality_options:
+        supported = ", ".join(sorted(quality_options))
         raise ValueError(f"--quality is not supported for {args.model}; accepted values: {supported}")
     args.requested_size = args.size or ""
     if args.size:
@@ -647,7 +908,7 @@ def configure_runtime(args: argparse.Namespace, connection: dict[str, str]) -> N
             elif ratio and all(int(value) > 0 for value in ratio.groups()):
                 args.size = f"{int(ratio.group(1))}:{int(ratio.group(2))}"
             elif tier:
-                args.size = f"{tier.group(1)}K"
+                args.size = f"{tier.group(1).upper()}K"
             else:
                 raise ValueError("Nano Banana --size must be WIDTHxHEIGHT, WIDTH:HEIGHT, or 1K/2K/4K")
             args.size_limited = False
@@ -663,6 +924,7 @@ def main() -> int:
         connection = resolve_cli_connection(
             process_connection_id=args.connection_id,
             process_connection_name=args.connection_name,
+            target_model=args.model or "",
         )
         configure_runtime(args, connection)
     except ValueError as exc:
@@ -675,7 +937,7 @@ def main() -> int:
     job_context = None
     try:
         if args.list_models:
-            print(json.dumps({"models": list_models(base_url, api_key, args.timeout)}, ensure_ascii=False))
+            print(json.dumps(list_models_bundle(base_url, api_key, args.timeout), ensure_ascii=False))
             return 0
         if args.check:
             check_model(base_url, api_key, args.model, args.protocol, args.timeout)
@@ -683,7 +945,8 @@ def main() -> int:
         output = Path(args.output).expanduser().resolve()
         gallery_dir = Path(args.gallery_dir).expanduser().resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
-        mode = "image-to-image" if args.input_image_bytes else "text-to-image"
+        has_refs = bool(args.input_image_bytes or args.input_image_urls)
+        mode = "image-to-image" if has_refs else "text-to-image"
         job_id = args.job_id or f"codex-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
         job_name = str(args.name or output.stem).strip()[:120] or output.stem
         created_at = now_iso()
@@ -702,6 +965,7 @@ def main() -> int:
                 progress.emit(f"[history] skipped because output is outside gallery directory: {gallery_dir}")
 
         manifest_payload = {
+            "media_type": "image",
             "prompt": args.prompt,
             "protocol": args.protocol,
             "mode": mode,
@@ -712,6 +976,7 @@ def main() -> int:
 
         job_context = {
             "id": job_id,
+            "media_type": "image",
             "name": job_name,
             "created_at": created_at,
             "started_at": started_at,
@@ -750,15 +1015,17 @@ def main() -> int:
             request_started_at = time.monotonic()
             attempts = 0
             progress.request_started(index)
+            remote_url = ""
             try:
                 for attempt in range(args.retries + 1):
                     attempts = attempt + 1
                     try:
-                        image_bytes, mime_type = (
-                            generate_gemini(base_url, api_key, args)
-                            if args.protocol == "gemini"
-                            else generate_openai(base_url, api_key, args)
-                        )
+                        if args.protocol == "gemini":
+                            image_bytes, mime_type, remote_url = generate_gemini(base_url, api_key, args)
+                        elif args.protocol == "m2a":
+                            image_bytes, mime_type, remote_url = generate_m2a(base_url, api_key, args)
+                        else:
+                            image_bytes, mime_type, remote_url = generate_openai(base_url, api_key, args)
                         break
                     except (TransientError, TimeoutError) as exc:
                         if attempt >= args.retries:
@@ -778,7 +1045,7 @@ def main() -> int:
                 item_output.write_bytes(image_bytes)
                 duration = time.monotonic() - request_started_at
                 progress.request_completed(index, duration, len(image_bytes), width, height)
-                return {
+                entry: dict[str, Any] = {
                     "index": index,
                     "bytes": len(image_bytes),
                     "mime_type": mime_type,
@@ -788,6 +1055,9 @@ def main() -> int:
                     "duration_seconds": round(duration, 3),
                     "output": str(item_output),
                 }
+                if remote_url:
+                    entry["remote_url"] = remote_url
+                return entry
             except (RuntimeError, ValueError, OSError) as exc:
                 duration = time.monotonic() - request_started_at
                 progress.request_failed(index, duration, exc)
@@ -815,6 +1085,7 @@ def main() -> int:
         completed_at = now_iso()
         status = "failed" if failures else "completed"
         result = {
+            "media_type": "image",
             "model": args.model,
             "protocol": args.protocol,
             "mode": mode,
@@ -843,9 +1114,10 @@ def main() -> int:
             completed_at = now_iso()
             duration = round(max(0.0, time.monotonic() - progress.started_at), 3)
             result = {
+                "media_type": "image",
                 "model": job_context["model"],
                 "protocol": job_context["protocol"],
-                "mode": "image-to-image" if args.input_image_bytes else "text-to-image",
+                "mode": "image-to-image" if (args.input_image_bytes or args.input_image_urls) else "text-to-image",
                 "requested": job_context["count"],
                 "concurrency": job_context["concurrency"],
                 "succeeded": 0,

@@ -1,0 +1,9 @@
+.git
+.github
+outputs
+skills/klong-image/web/node_modules
+**/__pycache__
+**/*.pyc
+.env
+**/.env
+.DS_Store

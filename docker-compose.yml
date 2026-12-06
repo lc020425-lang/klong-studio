@@ -1,0 +1,9 @@
+services:
+  klong-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: klong-studio
+    ports:
+      - "8765:80"
+    restart: unless-stopped

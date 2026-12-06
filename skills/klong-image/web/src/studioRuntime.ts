@@ -1,12 +1,17 @@
 import { openDB, type IDBPDatabase } from 'idb'
 import JSZip from 'jszip'
 import {
-  imageModelIds,
+  BUILTIN_VIDEO_SPECS,
+  classifyModelKind,
   imageModelProtocol,
   isExactImageModel,
   isNanoBananaModel,
   modelQualityOptions,
   normalizeNanoBananaSize,
+  partitionModels,
+  updateDynamicModelCatalog,
+  videoModelSpec,
+  type CatalogModelEntry,
 } from './imageModels'
 import {
   IMAGE_RATIOS,
@@ -34,6 +39,11 @@ type StoredConnection = {
   base_url: string
   default_model: string
   models: string[]
+  video_models?: string[]
+  chat_models?: string[]
+  all_models?: string[]
+  detected_groups?: string[]
+  m2a_protocol?: boolean
   models_synced_at: string
   key_hint: string
   key_cipher?: ArrayBuffer
@@ -43,6 +53,7 @@ type StoredConnection = {
 
 type StoredImage = {
   id: string
+  media_type?: 'image' | 'video'
   name: string
   bytes: number
   created_at: string
@@ -51,6 +62,10 @@ type StoredImage = {
   model: string
   protocol: string
   mode: string
+  remote_url?: string
+  resolution?: string
+  aspect_ratio?: string
+  seconds?: number
   connection_id?: string
   connection_name?: string
   width?: number
@@ -83,10 +98,10 @@ type PromptRegistrySource = {
 }
 
 const DB_NAME = 'klong-prompt-studio'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const DEFAULT_BASE_URL = 'https://api.klong.lat'
 const DEFAULT_MODEL = 'gpt-image-2'
-const MAX_INPUT_IMAGES = 5
+const MAX_INPUT_IMAGES = 16
 const MAX_INPUT_BYTES = 20 * 1024 * 1024
 const INPUT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
 const PROMPT_REGISTRY_BASE = 'https://raw.githubusercontent.com/yukkcat/image-prompts/main/dist'
@@ -641,28 +656,32 @@ function geminiImageReference(data: any): GeminiImageReference | null {
     Array.isArray(candidate?.content?.parts) ? candidate.content.parts : []
   ))
 
+  // Tier 1: Structured file_data.file_uri or inline_data.data
   for (const part of parts) {
     const file = part?.fileData || part?.file_data
     const url = httpUrl(file?.fileUri || file?.file_uri)
     if (url) return { kind: 'url', url }
-  }
-
-  const markdownImage = /!\[[^\]]*\]\(\s*<?(https?:\/\/[^)\s>]+)>?\s*\)/i
-  for (const part of parts) {
-    const match = typeof part?.text === 'string' ? part.text.match(markdownImage) : null
-    const url = httpUrl(match?.[1])
-    if (url) return { kind: 'url', url }
-  }
-
-  for (const part of parts) {
     const inline = part?.inlineData || part?.inline_data
     if (inline?.data) {
       return {
         kind: 'inline',
-        data: String(inline.data),
+        data: String(inline.data).replace(/\s+/g, ''),
         mimeType: String(inline.mimeType || inline.mime_type || 'image/png'),
       }
     }
+  }
+
+  // Tier 2 & 3: Markdown link or bare URL in text parts
+  const markdownImage = /!\[[^\]]*\]\(\s*<?(https?:\/\/[^)\s>]+)>?\s*\)/i
+  const bareUrl = /(https?:\/\/[^\s<>"')]+)/i
+  for (const part of parts) {
+    if (typeof part?.text !== 'string' || !part.text.trim()) continue
+    const mdMatch = part.text.match(markdownImage)
+    const mdUrl = httpUrl(mdMatch?.[1])
+    if (mdUrl) return { kind: 'url', url: mdUrl }
+    const rawMatch = part.text.match(bareUrl)
+    const rawUrl = httpUrl(rawMatch?.[1]?.replace(/[.,;\]]+$/, ''))
+    if (rawUrl) return { kind: 'url', url: rawUrl }
   }
   return null
 }
@@ -676,7 +695,8 @@ function imageMimeFromBytes(bytes: Uint8Array, fallback = '') {
 }
 
 function blobFromBase64(value: string, mime = '') {
-  const binary = atob(value)
+  const cleaned = value.replace(/\s+/g, '')
+  const binary = atob(cleaned)
   const bytes = new Uint8Array(binary.length)
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
   return new Blob([bytes], { type: imageMimeFromBytes(bytes, mime) })
@@ -696,30 +716,69 @@ async function imageDimensions(blob: Blob): Promise<{ width?: number; height?: n
 class LocalRuntime implements StudioRuntime {
   readonly mode = 'local' as const
 
-  constructor(private readonly token: string) {}
+  constructor(private token: string) {}
 
-  async request(path: string, options: RequestInit = {}) {
+  private async refreshToken(): Promise<boolean> {
+    try {
+      const res = await fetch('/api/token', { cache: 'no-store' })
+      if (res.ok) {
+        const data = await res.json()
+        if (data?.token) {
+          this.token = String(data.token)
+          return true
+        }
+      }
+      const htmlRes = await fetch('/', { cache: 'no-store' })
+      if (htmlRes.ok) {
+        const html = await htmlRes.text()
+        const matched = html.match(/name="klong-token"\s+content="([^"]+)"/i)
+        if (matched?.[1] && matched[1] !== '__KLONG_TOKEN__') {
+          this.token = matched[1]
+          return true
+        }
+      }
+    } catch {}
+    return false
+  }
+
+  async request(path: string, options: RequestInit = {}, retried = false): Promise<any> {
     const response = await fetch(path, {
       ...options,
       headers: { ...(options.headers || {}), 'X-Klong-Token': this.token },
     })
+    if (response.status === 403 && !retried && (await this.refreshToken())) {
+      return this.request(path, options, true)
+    }
+    const ctype = (response.headers.get('Content-Type') || '').toLowerCase()
+    if (!ctype.includes('application/json')) {
+      if (!response.ok) throw await responseError(response)
+      const rawText = await response.text()
+      try {
+        return JSON.parse(rawText)
+      } catch {
+        throw new Error('本地服务返回了非 JSON 响应，请刷新页面重试')
+      }
+    }
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
     return data
   }
 
-  async archive(payload: Record<string, unknown>) {
+  async archive(payload: Record<string, unknown>, retried = false): Promise<Blob> {
     const response = await fetch('/api/gallery/archive', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Klong-Token': this.token },
       body: JSON.stringify(payload),
     })
+    if (response.status === 403 && !retried && (await this.refreshToken())) {
+      return this.archive(payload, true)
+    }
     if (!response.ok) throw await responseError(response)
     return response.blob()
   }
 
-  promptPreview(item: { id: string }) {
-    return `/api/preview?id=${encodeURIComponent(item.id)}`
+  promptPreview(item: { id: string; preview?: string }) {
+    return item.preview || `/api/preview?id=${encodeURIComponent(item.id)}`
   }
 
   downloadUrl(url: string) {
@@ -733,16 +792,20 @@ class BrowserRuntime implements StudioRuntime {
   readonly mode = 'browser' as const
   private db!: IDBPDatabase
   private promptLibrary?: PromptLibrary
+  private catalogCache?: { base_url: string; fetched_at: number; groups: Record<string, string>; models: CatalogModelEntry[] }
   private readonly objectUrls = new Map<string, string>()
   private readonly activeJobs = new Set<string>()
+  private readonly agentAborters = new Map<string, AbortController>()
+  private readonly pendingApprovals = new Map<string, { sessionId: string; resolve: (val: any) => void }>()
 
   async initialize() {
     this.db = await openDB(DB_NAME, DB_VERSION, {
       upgrade(database) {
-        database.createObjectStore('settings')
-        database.createObjectStore('connections', { keyPath: 'id' })
-        database.createObjectStore('jobs', { keyPath: 'id' })
-        database.createObjectStore('images', { keyPath: 'id' })
+        if (!database.objectStoreNames.contains('settings')) database.createObjectStore('settings')
+        if (!database.objectStoreNames.contains('connections')) database.createObjectStore('connections', { keyPath: 'id' })
+        if (!database.objectStoreNames.contains('jobs')) database.createObjectStore('jobs', { keyPath: 'id' })
+        if (!database.objectStoreNames.contains('images')) database.createObjectStore('images', { keyPath: 'id' })
+        if (!database.objectStoreNames.contains('agent_sessions')) database.createObjectStore('agent_sessions', { keyPath: 'id' })
       },
     })
     await this.failInterruptedJobs()
@@ -769,7 +832,24 @@ class BrowserRuntime implements StudioRuntime {
     const method = String(options.method || 'GET').toUpperCase()
     const payload = method === 'GET' ? {} : parseBody(options)
 
+    if (method === 'GET' && url.pathname === '/api/health') return { ok: true, mode: 'browser' }
+    if (url.pathname === '/api/agent/runtimes') {
+      return {
+        runtimes: [
+          {
+            id: 'api',
+            name: '小恐龙 Agent',
+            badge: '内置',
+            available: true,
+            description: '浏览器内置多模态与词库检索助手',
+          },
+        ],
+      }
+    }
+    if (method === 'GET' && url.pathname === '/api/catalog') return this.catalogSnapshot(false)
+    if (method === 'POST' && url.pathname === '/api/catalog/sync') return this.catalogSnapshot(true)
     if (method === 'GET' && url.pathname === '/api/settings') return this.settingsSnapshot()
+    if (method === 'POST' && url.pathname === '/api/settings/keyring') return this.setKeyringOptions(payload)
     if (method === 'GET' && url.pathname === '/api/storage') return this.storageSnapshot()
     if (method === 'POST' && url.pathname === '/api/storage') return this.storageAction(payload)
     if (method === 'GET' && url.pathname === '/api/library') return this.librarySnapshot()
@@ -778,9 +858,18 @@ class BrowserRuntime implements StudioRuntime {
     if (method === 'POST' && url.pathname === '/api/settings/test') return this.testConnection(payload)
     if (method === 'POST' && url.pathname === '/api/connections') return this.saveConnection('', payload)
     if (method === 'GET' && url.pathname === '/api/gallery') return this.galleryPage(url.searchParams)
+    if (method === 'POST' && url.pathname === '/api/gallery/upload') return this.uploadGalleryImage(payload)
     if (method === 'POST' && url.pathname === '/api/gallery/action') return this.galleryAction(payload)
     if (method === 'GET' && url.pathname === '/api/jobs') return this.jobHistory(url.searchParams)
     if (method === 'POST' && url.pathname === '/api/jobs') return this.createJob(payload)
+    if (method === 'GET' && url.pathname === '/api/agent/sessions') return this.agentSessions()
+    if (method === 'POST' && url.pathname === '/api/agent/chat') return this.agentChat(payload)
+
+    const agentMatch = url.pathname.match(/^\/api\/agent\/sessions\/([A-Za-z0-9_-]+)(?:\/(delete|cancel|approve))?$/)
+    if (method === 'GET' && agentMatch && !agentMatch[2]) return this.getAgentSession(agentMatch[1])
+    if (method === 'POST' && agentMatch?.[2] === 'delete') return this.deleteAgentSession(agentMatch[1])
+    if (method === 'POST' && agentMatch?.[2] === 'cancel') return this.cancelAgentSession(agentMatch[1])
+    if (method === 'POST' && agentMatch?.[2] === 'approve') return this.approveAgentSession(agentMatch[1], payload)
 
     const connectionMatch = url.pathname.match(/^\/api\/connections\/([A-Za-z0-9_-]+)(?:\/(activate|delete))?$/)
     if (method === 'POST' && connectionMatch) {
@@ -794,6 +883,71 @@ class BrowserRuntime implements StudioRuntime {
     if (method === 'POST' && jobMatch?.[2] === 'delete') return this.deleteJobHistory(jobMatch[1])
 
     throw new Error(`浏览器运行时不支持 ${method} ${url.pathname}`)
+  }
+
+  private async catalogSnapshot(force = false) {
+    const snap = await this.settingsSnapshot()
+    const baseUrl = cleanBaseUrl(snap.base_url || DEFAULT_BASE_URL)
+    if (this.catalogCache && !force && this.catalogCache.base_url === baseUrl && Date.now() - this.catalogCache.fetched_at < 3600_000) {
+      return { ...this.catalogCache, video_specs: BUILTIN_VIDEO_SPECS }
+    }
+    try {
+      const resp = await fetch(`${baseUrl}/api/pricing`, { credentials: 'omit', headers: { Accept: 'application/json' } })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const raw = await resp.json()
+      const groups: Record<string, string> = {}
+      if (plainRecord(raw?.usable_group)) {
+        for (const [k, v] of Object.entries(raw.usable_group)) {
+          if (k && k.toLowerCase() !== 'auto') groups[k.trim()] = String(v || '').trim()
+        }
+      }
+      const models: CatalogModelEntry[] = []
+      for (const item of Array.isArray(raw?.data) ? raw.data : []) {
+        if (!plainRecord(item) || !item.model_name) continue
+        const id = String(item.model_name).trim()
+        const tags = String(item.tags || '').split(/[,，/]+/).map((s) => s.trim()).filter(Boolean)
+        const endpoints = Array.isArray(item.supported_endpoint_types) ? item.supported_endpoint_types.map((s: any) => String(s).toLowerCase()) : []
+        const enableGroups = Array.isArray(item.enable_groups) ? item.enable_groups.map((s: any) => String(s).trim()).filter(Boolean) : []
+        for (const g of enableGroups) if (!(g in groups)) groups[g] = ''
+        const desc = String(item.description || '').trim()
+        const lowerId = id.toLowerCase()
+        const textOnly = desc.includes('仅支持文本') || (lowerId.startsWith('gpt-') && !lowerId.startsWith('gpt-image-') && !endpoints.includes('image-generation'))
+        const isVideo = tags.some((t) => t.includes('视频')) || enableGroups.some((g) => g.includes('视频')) || classifyModelKind(id) === 'video'
+        const isImage = !isVideo && !textOnly && (tags.some((t) => t.includes('画图')) || endpoints.includes('image-generation') || classifyModelKind(id) === 'image')
+        const kind = isVideo ? 'video' : isImage ? 'image' : 'chat'
+        const forceOpenai = desc.toLowerCase().includes('仅支持 openai') || lowerId.includes('banana')
+        const protocol = isVideo
+          ? 'openai-video'
+          : isImage
+            ? (!forceOpenai && lowerId.startsWith('gemini-') ? 'gemini' : 'openai')
+            : (endpoints.includes('anthropic') && !endpoints.includes('openai') ? 'anthropic' : 'openai')
+        models.push({
+          id,
+          kind,
+          protocol,
+          groups: enableGroups,
+          endpoints,
+          tags,
+          description: String(item.description || '').trim(),
+          ...(isVideo ? { video_spec: videoModelSpec(id) } : {}),
+        })
+      }
+      updateDynamicModelCatalog(models)
+      this.catalogCache = { base_url: baseUrl, fetched_at: Date.now(), groups, models }
+      return { ...this.catalogCache, video_specs: BUILTIN_VIDEO_SPECS }
+    } catch {
+      const fallbackModels: CatalogModelEntry[] = Object.entries(BUILTIN_VIDEO_SPECS).map(([id, spec]) => ({
+        id,
+        kind: 'video',
+        protocol: 'openai-video',
+        groups: ['视频分组'],
+        endpoints: ['openai'],
+        tags: ['文生视频', '图生视频'],
+        description: spec.label,
+        video_spec: spec,
+      }))
+      return { base_url: baseUrl, fetched_at: 0, groups: {}, models: fallbackModels, video_specs: BUILTIN_VIDEO_SPECS }
+    }
   }
 
   async archive(payload: Record<string, unknown>) {
@@ -852,6 +1006,11 @@ class BrowserRuntime implements StudioRuntime {
       base_url: connection.base_url,
       default_model: connection.default_model,
       models: connection.models || [],
+      video_models: connection.video_models || [],
+      chat_models: connection.chat_models || [],
+      all_models: connection.all_models || [],
+      detected_groups: connection.detected_groups || [],
+      m2a_protocol: Boolean(connection.m2a_protocol),
       models_synced_at: connection.models_synced_at || '',
       key_configured: configured,
       key_source: configured ? 'browser' : 'none',
@@ -861,28 +1020,61 @@ class BrowserRuntime implements StudioRuntime {
     }
   }
 
+  private async setKeyringOptions(payload: Record<string, any>) {
+    if ('auto_route_groups' in payload) {
+      await this.db.put('settings', Boolean(payload.auto_route_groups), 'auto-route-groups')
+    }
+    return this.settingsSnapshot()
+  }
+
   private async settingsSnapshot() {
     const stored = await this.db.getAll('connections') as StoredConnection[]
     const connections = stored
       .sort((left, right) => left.created_at.localeCompare(right.created_at))
       .map((connection) => this.connectionPublic(connection))
     let activeId = String(await this.db.get('settings', 'active-connection-id') || '')
+    const savedAutoRoute = await this.db.get('settings', 'auto-route-groups')
+    const autoRoute = savedAutoRoute === undefined ? true : Boolean(savedAutoRoute)
     if (!connections.some((connection) => connection.id === activeId)) {
       activeId = connections[0]?.id || ''
       if (activeId) await this.db.put('settings', activeId, 'active-connection-id')
     }
     const fallback = {
       id: '', name: '未配置', base_url: DEFAULT_BASE_URL, default_model: DEFAULT_MODEL,
-      models: [], models_synced_at: '', key_configured: false, key_source: 'none', key_hint: '',
+      models: [], video_models: [], chat_models: [], all_models: [], detected_groups: [],
+      m2a_protocol: false, models_synced_at: '', key_configured: false, key_source: 'none', key_hint: '',
       persistent_secret_storage: true, readonly: false,
     }
     const active = connections.find((connection) => connection.id === activeId) || fallback
+
+    const image_models: string[] = []
+    const video_models: string[] = []
+    const chat_models: string[] = []
+    const model_owners: Record<string, { id: string; name: string }> = {}
+    for (const c of connections) {
+      if (!c.key_configured) continue
+      for (const m of c.models || []) {
+        if (!image_models.includes(m)) image_models.push(m)
+        model_owners[m] ||= { id: c.id, name: c.name }
+      }
+      for (const m of c.video_models || []) {
+        if (!video_models.includes(m)) video_models.push(m)
+        model_owners[m] ||= { id: c.id, name: c.name }
+      }
+      for (const m of c.chat_models || []) {
+        if (!chat_models.includes(m)) chat_models.push(m)
+        model_owners[m] ||= { id: c.id, name: c.name }
+      }
+    }
+
     return {
-      schema_version: 2,
+      schema_version: 3,
       runtime: 'browser',
+      auto_route_groups: autoRoute,
       active_connection_id: activeId,
       active_connection: active,
       connections,
+      keyring: { image_models, video_models, chat_models, model_owners },
       base_url: active.base_url,
       default_model: active.default_model,
       key_configured: active.key_configured,
@@ -899,13 +1091,19 @@ class BrowserRuntime implements StudioRuntime {
     if (!name || name.length > 60) throw new Error('连接名称不能为空且不能超过 60 个字符')
     const defaultModel = String(payload.default_model || current?.default_model || DEFAULT_MODEL).trim()
     if (!defaultModel || defaultModel.length > 120) throw new Error('默认模型不能为空且不能超过 120 个字符')
+    const uniq = (v: unknown, fb: string[] = []) => Array.isArray(v) ? [...new Set(v.map(String).filter(Boolean))] : fb
     const record: StoredConnection = {
       id: current?.id || randomId().slice(0, 12),
       name,
       base_url: cleanBaseUrl(payload.base_url || current?.base_url),
       default_model: defaultModel,
-      models: Array.isArray(payload.models) ? [...new Set(payload.models.map(String).filter(Boolean))] : current?.models || [],
-      models_synced_at: Array.isArray(payload.models) ? nowIso() : current?.models_synced_at || '',
+      models: uniq(payload.models, current?.models || []),
+      video_models: uniq(payload.video_models, current?.video_models || []),
+      chat_models: uniq(payload.chat_models, current?.chat_models || []),
+      all_models: uniq(payload.all_models, current?.all_models || []),
+      detected_groups: uniq(payload.detected_groups, current?.detected_groups || []),
+      m2a_protocol: 'm2a_protocol' in payload ? Boolean(payload.m2a_protocol) : Boolean(current?.m2a_protocol),
+      models_synced_at: Array.isArray(payload.models) || Array.isArray(payload.all_models) ? nowIso() : current?.models_synced_at || '',
       key_hint: current?.key_hint || '',
       key_cipher: current?.key_cipher,
       key_iv: current?.key_iv,
@@ -937,16 +1135,33 @@ class BrowserRuntime implements StudioRuntime {
     return this.settingsSnapshot()
   }
 
-  private async resolveConnection(connectionId: unknown) {
-    const id = String(connectionId || await this.db.get('settings', 'active-connection-id') || '')
-    const connection = id ? await this.db.get('connections', id) as StoredConnection | undefined : undefined
-    if (!connection) throw new Error('请先配置一个连接')
+  private async resolveConnection(connectionId: unknown, targetModel = '') {
+    const stored = await this.db.getAll('connections') as StoredConnection[]
+    const savedAutoRoute = await this.db.get('settings', 'auto-route-groups')
+    const autoRoute = savedAutoRoute === undefined ? true : Boolean(savedAutoRoute)
+    const requestedId = String(connectionId || await this.db.get('settings', 'active-connection-id') || '')
+    let connection = stored.find((item) => item.id === requestedId)
+    const lowerTarget = targetModel.trim().toLocaleLowerCase()
+    const hasModel = (c: StoredConnection) => {
+      const list = [...(c.all_models || []), ...(c.models || []), ...(c.video_models || []), ...(c.chat_models || [])]
+      return list.some((m) => m.toLocaleLowerCase() === lowerTarget)
+    }
+    if (autoRoute && lowerTarget) {
+      const synced = Boolean(connection && ((connection.all_models && connection.all_models.length) || connection.models.length))
+      if (!connection || (synced && !hasModel(connection))) {
+        const matched = stored.find((c) => Boolean(c.key_cipher && c.key_iv) && hasModel(c))
+        if (matched) connection = matched
+      }
+    }
+    if (!connection) connection = stored.find((c) => Boolean(c.key_cipher && c.key_iv))
+    if (!connection) throw new Error('请先配置一个有效连接')
     const apiKey = await this.decryptKey(connection)
     if (!apiKey) throw new Error('当前连接没有可用的 API Key')
     return { connection, apiKey }
   }
 
-  private async fetchModels(baseUrl: string, apiKey: string) {
+  private async fetchModelsBundle(baseUrl: string, apiKey: string) {
+    await this.catalogSnapshot(false)
     const response = await fetch(apiUrl(baseUrl, '/v1/models'), {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
       credentials: 'omit',
@@ -955,15 +1170,24 @@ class BrowserRuntime implements StudioRuntime {
     const data = await response.json()
     const raw = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : null
     if (!raw) throw new Error('模型接口响应中没有模型数组')
-    return imageModelIds(raw)
+    return partitionModels(raw)
   }
 
   private async testConnection(payload: Record<string, any>) {
     const current = payload.connection_id ? await this.db.get('connections', String(payload.connection_id)) as StoredConnection | undefined : undefined
     const key = String(payload.api_key || '').trim() || (current ? await this.decryptKey(current) : '')
     if (!key) throw new Error('请填写 API Key')
-    const models = await this.fetchModels(String(payload.base_url || current?.base_url || DEFAULT_BASE_URL), key)
-    return { ok: true, models, model_count: models.length }
+    const bundle = await this.fetchModelsBundle(String(payload.base_url || current?.base_url || DEFAULT_BASE_URL), key)
+    return {
+      ok: true,
+      models: bundle.image_models,
+      video_models: bundle.video_models,
+      chat_models: bundle.chat_models,
+      all_models: bundle.all_models,
+      detected_groups: [],
+      model_count: bundle.image_models.length,
+      total_model_count: bundle.all_models.length,
+    }
   }
 
   private async loadPromptLibrary(force = false) {
@@ -1028,12 +1252,15 @@ class BrowserRuntime implements StudioRuntime {
     const images = await this.db.getAll('images') as StoredImage[]
     const estimate: StorageEstimate = await navigator.storage?.estimate?.().catch(() => ({})) || {}
     const persisted = await navigator.storage?.persisted?.().catch(() => false) || false
+    const videoCount = images.filter((i) => i.media_type === 'video').length
     return {
-      output_dir: '此浏览器 / 小恐龙图库',
-      default_output_dir: '此浏览器 / 小恐龙图库',
+      output_dir: '此浏览器 / 小恐龙作品库',
+      default_output_dir: '此浏览器 / 小恐龙作品库',
       source: 'browser',
       locked: true,
       image_count: images.length,
+      photo_count: images.length - videoCount,
+      video_count: videoCount,
       total_bytes: images.reduce((sum, image) => sum + Number(image.bytes || image.blob?.size || 0), 0),
       browser_persisted: persisted,
       quota_bytes: Number(estimate.quota || 0),
@@ -1053,7 +1280,7 @@ class BrowserRuntime implements StudioRuntime {
       this.objectUrls.clear()
       return this.storageSnapshot()
     }
-    throw new Error('浏览器图库不使用本地目录')
+    throw new Error('浏览器作品库不使用本地目录')
   }
 
   private async imageUrl(imageId: string) {
@@ -1068,20 +1295,26 @@ class BrowserRuntime implements StudioRuntime {
 
   private imagePublic(image: StoredImage, url: string) {
     const { blob: _blob, job_id: _jobId, ...publicImage } = image
-    return { ...publicImage, relative_path: image.name, url }
+    return { ...publicImage, media_type: image.media_type || 'image', relative_path: image.name, url }
   }
 
-  private async galleryRecords(keyword = '') {
+  private async galleryRecords(keyword = '', mediaType = 'all') {
     const value = keyword.trim().toLocaleLowerCase()
     const images = await this.db.getAll('images') as StoredImage[]
-    return images.filter((image) => !value || `${image.name} ${image.prompt} ${image.model}`.toLocaleLowerCase().includes(value))
+    return images.filter((image) => {
+      const kind = image.media_type || 'image'
+      if (mediaType === 'image' && kind !== 'image') return false
+      if (mediaType === 'video' && kind !== 'video') return false
+      return !value || `${image.name} ${image.prompt} ${image.model}`.toLocaleLowerCase().includes(value)
+    })
   }
 
   private async galleryPage(params: URLSearchParams) {
     const offset = Math.max(0, Number(params.get('offset') || 0))
     const limit = Math.min(60, Math.max(1, Number(params.get('limit') || 24)))
     const sort = String(params.get('sort') || 'created_desc')
-    const records = await this.galleryRecords(String(params.get('keyword') || ''))
+    const mediaType = String(params.get('media_type') || 'all')
+    const records = await this.galleryRecords(String(params.get('keyword') || ''), mediaType)
     records.sort((left, right) => {
       let result = 0
       if (sort.startsWith('name_')) result = left.name.localeCompare(right.name, 'zh-CN')
@@ -1099,22 +1332,56 @@ class BrowserRuntime implements StudioRuntime {
       has_previous: safeOffset > 0,
       has_more: safeOffset + items.length < records.length,
       sort,
+      media_type: mediaType,
     }
   }
 
   private async selectedImages(payload: Record<string, any>) {
     const scope = String(payload.scope || 'ids')
-    const records = await this.galleryRecords(scope === 'query' ? String(payload.keyword || '') : '')
+    const mediaType = scope === 'query' ? String(payload.media_type || 'all') : 'all'
+    const records = await this.galleryRecords(scope === 'query' ? String(payload.keyword || '') : '', mediaType)
     const ids = new Set(Array.isArray(payload.ids) ? payload.ids.map(String) : [])
     const excluded = new Set(Array.isArray(payload.exclude_ids) ? payload.exclude_ids.map(String) : [])
     const selected = scope === 'query' ? records.filter((image) => !excluded.has(image.id)) : records.filter((image) => ids.has(image.id))
     if (!selected.length) throw new Error('没有选中任何作品')
-    if (selected.length > 1000) throw new Error('单次操作最多处理 1000 张作品')
+    if (selected.length > 1000) throw new Error('单次操作最多处理 1000 个作品')
     return selected
   }
 
+  private async uploadGalleryImage(payload: Record<string, any>) {
+    const dataUrl = String(payload.data_url || '').trim()
+    if (!dataUrl.startsWith('data:image/')) throw new Error('仅支持上传 PNG、JPEG 或 WebP 图片')
+    const resp = await fetch(dataUrl)
+    const blob = await resp.blob()
+    const id = randomId()
+    const ext = blob.type === 'image/webp' ? '.webp' : blob.type === 'image/jpeg' ? '.jpg' : '.png'
+    const rawName = String(payload.name || 'reference').replace(/\.[^.]+$/, '').slice(0, 40) || 'reference'
+    const name = `${rawName}-${id.slice(0, 6)}${ext}`
+    const createdAt = nowIso()
+    const record: StoredImage = {
+      id,
+      media_type: 'image',
+      name,
+      bytes: blob.size,
+      created_at: createdAt,
+      blob,
+      prompt: '',
+      model: '',
+      protocol: '',
+      mode: 'upload',
+      job_id: '',
+    }
+    await this.db.put('images', record)
+    let url = this.objectUrls.get(id)
+    if (!url) {
+      url = URL.createObjectURL(blob)
+      this.objectUrls.set(id, url)
+    }
+    return { id, media_type: 'image', name, bytes: blob.size, created_at: createdAt, url }
+  }
+
   private async galleryAction(payload: Record<string, any>) {
-    if (payload.action !== 'delete') throw new Error('不支持的图库操作')
+    if (payload.action !== 'delete') throw new Error('不支持的作品库操作')
     const images = await this.selectedImages(payload)
     const transaction = this.db.transaction('images', 'readwrite')
     for (const image of images) transaction.store.delete(image.id)
@@ -1133,30 +1400,13 @@ class BrowserRuntime implements StudioRuntime {
     if (!interrupted.length) return
     const transaction = this.db.transaction('jobs', 'readwrite')
     for (const job of interrupted) {
-      const result = job.result && typeof job.result === 'object' ? structuredClone(job.result) : job.result
       const completedAt = nowIso()
-      const currentBatch = result?.current_batch
-      if (currentBatch) {
-        const missing = Math.max(0, nonnegativeInteger(currentBatch.count) - nonnegativeInteger(currentBatch.succeeded) - nonnegativeInteger(currentBatch.failed))
-        currentBatch.status = 'failed'
-        currentBatch.completed_at = completedAt
-        currentBatch.failed = nonnegativeInteger(currentBatch.failed) + missing
-        result.failed = nonnegativeInteger(result.failed) + missing
-        if (missing) {
-          result.failures = [...(Array.isArray(result.failures) ? result.failures : []), {
-            batch_id: currentBatch.id,
-            error: `页面关闭，${missing} 个请求未完成。`,
-          }]
-        }
-      }
-      if (currentBatch && result?.batches?.length) result.batches[result.batches.length - 1] = { ...currentBatch }
       transaction.store.put({
         ...job,
         status: 'failed',
         updated_at: completedAt,
         completed_at: completedAt,
         error: '页面在任务完成前关闭，浏览器无法继续后台生成。',
-        result,
       })
     }
     await transaction.done
@@ -1170,27 +1420,49 @@ class BrowserRuntime implements StudioRuntime {
         url: image.id ? await this.imageUrl(image.id) : '',
       })))
     }
+    if (result?.videos) {
+      result.videos = await Promise.all(result.videos.map(async (video: Record<string, any>) => ({
+        ...video,
+        url: video.id ? await this.imageUrl(video.id) : '',
+      })))
+    }
     return { ...job, result }
   }
 
   private summary(job: Record<string, any>) {
     const result = job.result || {}
+    const mediaType = job.media_type || result.media_type || (result.videos?.length ? 'video' : 'image')
     const image = result.images?.[0]
+    const video = result.videos?.[0]
     return {
-      id: job.id, name: job.name, status: job.status, created_at: job.created_at,
+      id: job.id,
+      media_type: mediaType,
+      name: job.name,
+      status: job.status,
+      created_at: job.created_at,
       updated_at: job.updated_at || job.completed_at || job.created_at,
-      completed_at: job.completed_at || '', model: job.model,
-      connection_id: job.connection_id, connection_name: job.connection_name,
-      count: result.requested || job.count, concurrency: job.concurrency,
-      succeeded: result.succeeded || 0, failed: result.failed || 0,
+      completed_at: job.completed_at || '',
+      model: job.model,
+      prompt: String(job.prompt || '').slice(0, 140),
+      connection_id: job.connection_id,
+      connection_name: job.connection_name,
+      count: result.requested || job.count,
+      concurrency: job.concurrency,
+      succeeded: result.succeeded || 0,
+      failed: result.failed || 0,
       duration_seconds: result.duration_seconds || 0,
       thumbnail_url: image?.url || '',
+      video_url: video?.url || '',
     }
   }
 
   private async jobHistory(params: URLSearchParams) {
     const limit = Math.min(100, Math.max(1, Number(params.get('limit') || 50)))
-    const jobs = await this.db.getAll('jobs') as Array<Record<string, any>>
+    const mediaType = String(params.get('media_type') || 'all')
+    let jobs = await this.db.getAll('jobs') as Array<Record<string, any>>
+    if (mediaType === 'image' || mediaType === 'video') {
+      jobs = jobs.filter((j) => (j.media_type || 'image') === mediaType)
+    }
     jobs.sort((left, right) => String(right.updated_at || right.created_at).localeCompare(String(left.updated_at || left.created_at)))
     const hydrated = await Promise.all(jobs.slice(0, limit).map((job) => this.hydrateJob(job)))
     return { items: hydrated.map((job) => this.summary(job)), total: jobs.length }
@@ -1213,6 +1485,11 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async createJob(payload: Record<string, any>) {
+    const requestedKind = String(payload.media_type || '').toLowerCase()
+    const model = String(payload.model || (requestedKind === 'video' ? 'seedance2.5' : DEFAULT_MODEL)).trim()
+    const isVideo = requestedKind === 'video' || classifyModelKind(model) === 'video'
+    if (isVideo) return this.createVideoJob(payload, model)
+
     const prompt = String(payload.prompt || '').trim()
     if (!prompt || prompt.length > 100_000) throw new Error('提示词不能为空且不能超过 100,000 个字符')
     const count = Number(payload.count || 1)
@@ -1220,40 +1497,35 @@ class BrowserRuntime implements StudioRuntime {
     if (!Number.isInteger(count) || count < 1 || count > 100 || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > count) {
       throw new Error('生成数量必须为 1-100，并发数必须在 1 和生成数量之间')
     }
-    const model = String(payload.model || DEFAULT_MODEL).trim()
-    const modelProtocol = imageModelProtocol(model)
-    if (!modelProtocol) throw new Error(`${model} 不是此 Skill 可识别的图片模型`)
+    const { connection } = await this.resolveConnection(payload.connection_id, model)
+    const m2a = payload.protocol === 'm2a' || Boolean(connection.m2a_protocol)
+    const modelProtocol = m2a ? 'm2a' : imageModelProtocol(model)
+    if (!modelProtocol) throw new Error(`${model} 不是可识别的图片模型`)
     const quality = String(payload.quality || '')
-    if (quality && !modelQualityOptions(model).includes(quality as any)) throw new Error(`${model} 不支持 quality=${quality}`)
+    const supportedQualities = modelQualityOptions(model)
+    if (quality && supportedQualities.length && !supportedQualities.includes(quality as any)) throw new Error(`${model} 不支持 quality=${quality}`)
     const requestedSize = String(payload.size || '')
     const size = isExactImageModel(model) || modelProtocol === 'gemini'
       ? requestedSize
       : isNanoBananaModel(model)
         ? normalizeNanoBananaSize(requestedSize)
         : constrainImageSizeValue(requestedSize)
-    const geminiImageConfig = modelProtocol === 'gemini'
+    const geminiImageConfig = modelProtocol === 'gemini' || modelProtocol === 'm2a'
       ? normalizeGeminiImageConfig(payload, size)
       : { aspect_ratio: '', image_size: '' }
     const inputImages = normalizeInputImages(payload)
     const inputImageBlobs = await Promise.all(inputImages.map(inputImageBlob))
     const normalizedPayload: Record<string, any> = {
       ...payload,
-      size,
+      protocol: modelProtocol,
+      size: modelProtocol === 'gemini' ? '' : size,
       ...geminiImageConfig,
       input_images: inputImages,
       input_image_blobs: inputImageBlobs,
     }
     delete normalizedPayload.input_image
-    const { connection } = await this.resolveConnection(payload.connection_id)
     const continueJobId = String(payload.continue_job_id || '').trim()
-    if (continueJobId && !/^[A-Za-z0-9_-]{1,80}$/.test(continueJobId)) throw new Error('任务 ID 无效')
-    const previousJob = continueJobId
-      ? await this.db.get('jobs', continueJobId) as Record<string, any> | undefined
-      : undefined
-    if (continueJobId && !previousJob) throw new Error('要继续的任务不存在')
-    if (continueJobId && (this.activeJobs.has(continueJobId) || ['queued', 'running'].includes(String(previousJob?.status)))) {
-      throw new Error('当前任务仍在生成，请完成后再追加')
-    }
+    const previousJob = continueJobId ? await this.db.get('jobs', continueJobId) as Record<string, any> | undefined : undefined
     const { result: previousResult, batches: previousBatches } = continuationState(previousJob)
     const createdAt = nowIso()
     const batch = {
@@ -1263,10 +1535,10 @@ class BrowserRuntime implements StudioRuntime {
       completed_at: '',
       prompt,
       model,
-      size,
+      size: normalizedPayload.size,
       ...geminiImageConfig,
       mode: inputImages.length ? 'image-to-image' : 'text-to-image',
-      protocol: String(payload.protocol || ''),
+      protocol: modelProtocol,
       connection_id: connection.id,
       connection_name: connection.name,
       count,
@@ -1274,6 +1546,7 @@ class BrowserRuntime implements StudioRuntime {
     }
     const job = {
       id: continueJobId || randomId().slice(0, 16),
+      media_type: 'image',
       batch_id: batch.id,
       name: String(previousJob?.name || payload.filename || '').trim() || '创作任务',
       status: 'queued',
@@ -1284,9 +1557,9 @@ class BrowserRuntime implements StudioRuntime {
       model,
       connection_id: connection.id,
       connection_name: connection.name,
-      protocol: String(payload.protocol || ''),
+      protocol: modelProtocol,
       mode: batch.mode,
-      size,
+      size: normalizedPayload.size,
       ...geminiImageConfig,
       count,
       concurrency,
@@ -1298,6 +1571,195 @@ class BrowserRuntime implements StudioRuntime {
     this.activeJobs.add(job.id)
     void this.runJob(job.id, normalizedPayload, previousResult, previousBatches, batch).finally(() => this.activeJobs.delete(job.id))
     return job
+  }
+
+  private async createVideoJob(payload: Record<string, any>, model: string) {
+    const prompt = String(payload.prompt || '').trim()
+    if (!prompt) throw new Error('请输入视频提示词')
+    const { connection, apiKey } = await this.resolveConnection(payload.connection_id, model)
+    const seconds = Math.max(1, Math.min(30, Number(payload.seconds || 5)))
+    const resolution = String(payload.resolution || '720p').toLowerCase()
+    const aspectRatio = String(payload.aspect_ratio || '16:9')
+    const taskMode = String(payload.task_mode || 'generate')
+    const lastFrame = String(payload.last_frame || '').trim()
+    const refs: string[] = Array.isArray(payload.reference_images) ? payload.reference_images.map(String).filter(Boolean) : []
+    if (Array.isArray(payload.reference_asset_ids)) {
+      for (const id of payload.reference_asset_ids) {
+        const asset = await this.db.get('images', String(id)) as StoredImage | undefined
+        if (asset?.remote_url) refs.push(asset.remote_url)
+      }
+    }
+    const createdAt = nowIso()
+    const job: Record<string, any> = {
+      id: randomId().slice(0, 16),
+      media_type: 'video',
+      name: String(payload.filename || '').trim() || '视频任务',
+      status: 'queued',
+      created_at: createdAt,
+      updated_at: createdAt,
+      completed_at: '',
+      prompt,
+      model,
+      connection_id: connection.id,
+      connection_name: connection.name,
+      protocol: 'openai-video',
+      mode: refs.length ? 'image-to-video' : 'text-to-video',
+      aspect_ratio: aspectRatio,
+      resolution,
+      seconds,
+      count: 1,
+      concurrency: 1,
+      progress: [],
+      result: { media_type: 'video', model, requested: 1, succeeded: 0, failed: 0, videos: [], images: [], failures: [] },
+      error: '',
+    }
+    await this.db.put('jobs', job)
+    this.activeJobs.add(job.id)
+    void this.runVideoJob(job.id, connection, apiKey, refs, taskMode, lastFrame).finally(() => this.activeJobs.delete(job.id))
+    return job
+  }
+
+  private async runVideoJob(jobId: string, connection: StoredConnection, apiKey: string, refs: string[], taskMode: string, lastFrame = '') {
+    const started = performance.now()
+    const job = await this.db.get('jobs', jobId) as Record<string, any>
+    job.status = 'running'
+    job.started_at = nowIso()
+    await this.db.put('jobs', job)
+    try {
+      const lowerModel = String(job.model || '').toLowerCase()
+      const supportsLastFrame = ['seedance2.0', 'seedance2.5-flash-fixed', 'grok-imagine-video-1.5'].includes(lowerModel)
+      const safeLastFrame = supportsLastFrame ? lastFrame : ''
+      const effectiveRes = (lowerModel === 'grok-imagine-video-1.5' && job.resolution === '1080p' && (safeLastFrame || refs.length > 1))
+        ? '720p'
+        : job.resolution
+      const submitRes = await fetch(apiUrl(connection.base_url, '/v1/videos'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: job.model,
+          prompt: job.prompt,
+          seconds: job.seconds,
+          resolution: effectiveRes,
+          aspect_ratio: job.aspect_ratio,
+          ...(lowerModel.startsWith('seedance') && taskMode !== 'generate' ? { task_mode: taskMode } : {}),
+          ...(safeLastFrame
+            ? {
+                last_frame: safeLastFrame,
+                ...(refs.length === 1 ? { input_reference: refs[0] } : refs.length ? { reference_images: refs } : {}),
+              }
+            : (refs.length ? { reference_images: refs } : {})),
+        }),
+        credentials: 'omit',
+      })
+      if (!submitRes.ok) throw await responseError(submitRes)
+      let state = await submitRes.json()
+      const taskId = String(state?.id || state?.task_id || state?.data?.id || '')
+      if (!taskId) throw new Error('视频接口未返回任务 ID')
+      job.remote_task_id = taskId
+      job.progress = [`[submitted] task_id=${taskId}`]
+      await this.db.put('jobs', job)
+
+      let pollErrors = 0
+      for (let step = 0; step < 220; step += 1) {
+        const st = String(state?.status || state?.state || '').toLowerCase()
+        if (['completed', 'succeeded', 'success', 'done', 'finished'].includes(st)) break
+        if (['failed', 'error', 'cancelled', 'canceled'].includes(st)) {
+          throw new Error(String(state?.error?.message || state?.error || state?.fail_reason || `视频生成失败 (${st})`))
+        }
+        await new Promise((r) => window.setTimeout(r, 4000))
+        try {
+          const pollRes = await fetch(apiUrl(connection.base_url, `/v1/videos/${encodeURIComponent(taskId)}`), {
+            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+            credentials: 'omit',
+          })
+          if (!pollRes.ok) {
+            if (pollRes.status === 429 || pollRes.status >= 500) {
+              pollErrors += 1
+              if (pollErrors < 10) continue
+            }
+            throw await responseError(pollRes)
+          }
+          state = await pollRes.json()
+          pollErrors = 0
+        } catch (pollErr: any) {
+          if (pollErr instanceof TypeError || String(pollErr?.message || '').includes('fetch')) {
+            pollErrors += 1
+            if (pollErrors < 10) continue
+          }
+          throw pollErr
+        }
+        const cur = await this.db.get('jobs', jobId) as Record<string, any>
+        const pct = typeof state?.progress === 'number' ? ` progress=${state.progress}%` : ''
+        cur.progress = [...(cur.progress || []).slice(-40), `[polling] task_id=${taskId} status=${state?.status || 'running'}${pct}`]
+        cur.updated_at = nowIso()
+        await this.db.put('jobs', cur)
+      }
+
+      const directUrl = httpUrl(state?.video_url || state?.url || state?.output?.video_url || state?.data?.[0]?.url)
+      const contentEndpoint = apiUrl(connection.base_url, `/v1/videos/${encodeURIComponent(taskId)}/content`)
+      let baseHost = ''
+      let directHost = ''
+      try { baseHost = new URL(connection.base_url).host.toLowerCase() } catch {}
+      try { if (directUrl) directHost = new URL(directUrl).host.toLowerCase() } catch {}
+      const directNeedsAuth = Boolean(directUrl && ((baseHost && directHost === baseHost) || directUrl.includes('/v1/videos/')))
+      let dlRes = await fetch(
+        directUrl || contentEndpoint,
+        { headers: (!directUrl || directNeedsAuth) ? { Authorization: `Bearer ${apiKey}` } : {}, credentials: 'omit' },
+      )
+      if (!dlRes.ok && directUrl && directUrl !== contentEndpoint) {
+        dlRes = await fetch(contentEndpoint, { headers: { Authorization: `Bearer ${apiKey}` }, credentials: 'omit' })
+      }
+      if (!dlRes.ok) throw await responseError(dlRes)
+      const blob = await dlRes.blob()
+      const duration = Math.round((performance.now() - started) / 100) / 10
+      const videoId = randomId()
+      const name = `${job.name || 'video'}-${jobId.slice(0, 6)}.mp4`
+      const stored: StoredImage = {
+        id: videoId,
+        media_type: 'video',
+        name,
+        bytes: blob.size,
+        created_at: nowIso(),
+        blob,
+        prompt: job.prompt,
+        model: job.model,
+        protocol: 'openai-video',
+        mode: job.mode,
+        remote_url: directUrl,
+        resolution: job.resolution,
+        aspect_ratio: job.aspect_ratio,
+        seconds: job.seconds,
+        connection_id: connection.id,
+        connection_name: connection.name,
+        duration_seconds: duration,
+        job_id: jobId,
+      }
+      await this.db.put('images', stored)
+      const done = await this.db.get('jobs', jobId) as Record<string, any>
+      done.status = 'completed'
+      done.completed_at = nowIso()
+      done.updated_at = done.completed_at
+      done.result = {
+        media_type: 'video',
+        model: job.model,
+        requested: 1,
+        succeeded: 1,
+        failed: 0,
+        duration_seconds: duration,
+        videos: [{ index: 1, id: videoId, bytes: blob.size, seconds: job.seconds, resolution: job.resolution, duration_seconds: duration, remote_url: directUrl }],
+        images: [],
+        failures: [],
+      }
+      await this.db.put('jobs', done)
+    } catch (error: any) {
+      const failedJob = await this.db.get('jobs', jobId) as Record<string, any>
+      failedJob.status = 'failed'
+      failedJob.completed_at = nowIso()
+      failedJob.updated_at = failedJob.completed_at
+      failedJob.error = String(error?.message || error).slice(0, 800)
+      failedJob.result = { ...failedJob.result, failed: 1, failures: [{ error: failedJob.error }] }
+      await this.db.put('jobs', failedJob)
+    }
   }
 
   private async runJob(
@@ -1327,7 +1789,15 @@ class BrowserRuntime implements StudioRuntime {
         try {
           const generated = await this.generateWithRetry(job, payload, index)
           const dimensions = await imageDimensions(generated.blob)
-          const extension = generated.blob.type.includes('jpeg') ? 'jpg' : generated.blob.type.includes('webp') ? 'webp' : 'png'
+          const extension = generated.blob.type.includes('gif')
+            ? 'gif'
+            : generated.blob.type.includes('svg')
+              ? 'svg'
+              : generated.blob.type.includes('jpeg')
+                ? 'jpg'
+                : generated.blob.type.includes('webp')
+                  ? 'webp'
+                  : 'png'
           const stem = String(payload.filename || 'generated').replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0, 60) || 'generated'
           const uniqueStem = `${stem}-${String(batch.id).slice(0, 8)}`
           const name = total === 1 ? `${uniqueStem}.${extension}` : `${uniqueStem}-${String(index).padStart(3, '0')}.${extension}`
@@ -1335,6 +1805,7 @@ class BrowserRuntime implements StudioRuntime {
           const duration = Math.round((performance.now() - requestStarted) / 100) / 10
           const stored: StoredImage = {
             id: imageId,
+            media_type: 'image',
             name,
             bytes: generated.blob.size,
             created_at: nowIso(),
@@ -1343,6 +1814,7 @@ class BrowserRuntime implements StudioRuntime {
             model: job.model,
             protocol: generated.protocol,
             mode: payload.input_images?.length ? 'image-to-image' : 'text-to-image',
+            remote_url: generated.remoteUrl || '',
             connection_id: batch.connection_id,
             connection_name: batch.connection_name,
             ...dimensions,
@@ -1355,6 +1827,7 @@ class BrowserRuntime implements StudioRuntime {
           images.push({
             index, status: 'success', duration_seconds: duration, attempts: generated.attempts,
             bytes: stored.bytes, width: stored.width, height: stored.height,
+            remote_url: generated.remoteUrl || '',
             output: name, id: imageId, created_at: stored.created_at,
           })
         } catch (error: any) {
@@ -1399,7 +1872,8 @@ class BrowserRuntime implements StudioRuntime {
 
   private batchResult(job: Record<string, any>, images: Array<Record<string, any>>, failures: Array<Record<string, any>>, started: number) {
     return {
-      protocol: imageModelProtocol(job.model) || '',
+      media_type: 'image',
+      protocol: job.protocol || imageModelProtocol(job.model) || '',
       mode: job.mode,
       model: job.model,
       requested: job.count,
@@ -1413,32 +1887,17 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async generateWithRetry(job: Record<string, any>, payload: Record<string, any>, index: number) {
-    const retries = 0
-    let lastError: any
-    for (let attempt = 1; attempt <= retries + 1; attempt += 1) {
-      try {
-        const generated = await this.generateOne(job, payload)
-        return { ...generated, attempts: attempt, index }
-      } catch (error: any) {
-        lastError = error
-        const transient = error?.transient === true
-        if (!transient || attempt > retries) break
-        await new Promise((resolve) => window.setTimeout(resolve, 3000 * 2 ** (attempt - 1)))
-      }
-    }
-    lastError.attempts = lastError?.attempts || retries + 1
-    throw lastError
+    const generated = await this.generateOne(job, payload)
+    return { ...generated, attempts: 1, index }
   }
 
-  private async generateOne(job: Record<string, any>, payload: Record<string, any>) {
-    const { connection, apiKey } = await this.resolveConnection(job.connection_id)
-    const expectedProtocol = imageModelProtocol(job.model)
-    if (!expectedProtocol) throw new Error(`${job.model} 不是此 Skill 可识别的图片模型`)
-    const protocol = String(payload.protocol || expectedProtocol)
-    if (protocol !== expectedProtocol) throw new Error(`${job.model} 必须使用 ${expectedProtocol} 协议`)
+  private async generateOne(job: Record<string, any>, payload: Record<string, any>): Promise<{ blob: Blob; protocol: string; remoteUrl?: string }> {
+    const { connection, apiKey } = await this.resolveConnection(job.connection_id, job.model)
+    const protocol = String(payload.protocol || (connection.m2a_protocol ? 'm2a' : imageModelProtocol(job.model) || 'openai'))
+    const delivery = String(payload.delivery || 'auto').toLowerCase()
+    const outputFormat = String(payload.output_format || 'auto').toLowerCase()
     const controller = new AbortController()
-    const timeoutSeconds = 600
-    const timeout = window.setTimeout(() => controller.abort(), timeoutSeconds * 1000)
+    const timeout = window.setTimeout(() => controller.abort(), 600_000)
     try {
       const inputImages = Array.isArray(payload.input_images) ? payload.input_images as string[] : []
       const inputImageBlobs = Array.isArray(payload.input_image_blobs) ? payload.input_image_blobs as Blob[] : []
@@ -1452,12 +1911,20 @@ class BrowserRuntime implements StudioRuntime {
         const imageConfig: Record<string, string> = {}
         if (imageSettings.aspect_ratio) imageConfig.aspectRatio = imageSettings.aspect_ratio
         if (imageSettings.image_size) imageConfig.imageSize = imageSettings.image_size
-        const generationConfig: Record<string, any> = { responseModalities: ['IMAGE'] }
+        const generationConfig: Record<string, any> = {}
+        if (delivery === 'url') generationConfig.responseModalities = ['TEXT']
+        else if (delivery === 'b64') generationConfig.responseModalities = ['IMAGE']
         if (Object.keys(imageConfig).length) generationConfig.imageConfig = imageConfig
+        const headers: Record<string, string> = { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' }
+        if (!connection.base_url.toLowerCase().includes('googleapis.com')) headers.Authorization = `Bearer ${apiKey}`
         const response = await fetch(apiUrl(connection.base_url, `/v1beta/models/${encodeURIComponent(job.model)}:generateContent`), {
           method: 'POST',
-          headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
+          headers,
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts }],
+            ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
+            ...(outputFormat !== 'auto' ? { output_format: outputFormat } : {}),
+          }),
           credentials: 'omit',
           signal: controller.signal,
         })
@@ -1468,23 +1935,61 @@ class BrowserRuntime implements StudioRuntime {
         if (image?.kind === 'url') {
           const imageResponse = await fetch(image.url, { credentials: 'omit', signal: controller.signal })
           if (!imageResponse.ok) throw await this.generationError(imageResponse)
-          return { blob: await imageResponse.blob(), protocol: 'gemini' }
+          return { blob: await imageResponse.blob(), protocol: 'gemini', remoteUrl: image.url }
         }
-        throw new Error('Gemini 响应中没有文件地址、Markdown 图片地址或内联图片数据')
+        throw new Error('Gemini 响应中没有可用的图片数据或链接')
       }
 
       let response: Response
-      if (inputImageBlobs.length) {
+      if (protocol === 'm2a') {
+        response = await fetch(apiUrl(connection.base_url, '/v1/images/generations'), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'X-Media2API-Protocol': 'MEDIA2API', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: job.model,
+            prompt: job.prompt,
+            n: 1,
+            ...(job.size ? { size: job.size } : {}),
+            ...(job.aspect_ratio ? { aspect_ratio: job.aspect_ratio } : {}),
+            ...(job.image_size ? { image_size: job.image_size } : {}),
+            ...(payload.quality ? { quality: payload.quality } : {}),
+            ...(outputFormat !== 'auto' ? { output_format: outputFormat } : {}),
+            ...(delivery === 'url' ? { response_format: 'url' } : delivery === 'b64' ? { response_format: 'b64_json' } : {}),
+            ...(inputImages.length ? { reference_images: inputImages } : {}),
+          }),
+          credentials: 'omit',
+          signal: controller.signal,
+        })
+      } else if (inputImageBlobs.length) {
         const body = new FormData()
         body.set('model', job.model)
         body.set('prompt', job.prompt)
         body.set('n', '1')
-        if (job.size) body.set('size', job.size)
-        if (payload.quality) body.set('quality', String(payload.quality))
+        if (job.size) {
+          body.set('size', job.size)
+        } else {
+          if (job.aspect_ratio) body.set('aspect_ratio', String(job.aspect_ratio))
+          if (job.image_size) body.set('image_size', String(job.image_size))
+        }
+        if (payload.quality && payload.quality !== 'auto') body.set('quality', String(payload.quality))
+        if (delivery === 'url') body.set('response_format', 'url')
+        else if (delivery === 'b64') body.set('response_format', 'b64_json')
+        if (outputFormat !== 'auto') {
+          body.set('output_format', outputFormat)
+          if (outputFormat === 'gif') {
+            if (payload.frame_count) body.set('frame_count', String(payload.frame_count))
+            if (payload.frame_duration_ms) body.set('frame_duration_ms', String(payload.frame_duration_ms))
+            if (payload.gif_only !== false) body.set('gif_only', 'true')
+          }
+        }
         inputImageBlobs.forEach((image, index) => {
           const extension = image.type.includes('webp') ? 'webp' : image.type.includes('png') ? 'png' : 'jpg'
           body.append('image', image, `reference-${index + 1}.${extension}`)
         })
+        if (payload.mask_image && !['gif', 'svg'].includes(outputFormat)) {
+          const maskBlob = await inputImageBlob(String(payload.mask_image), 0)
+          body.append('mask', maskBlob, 'mask.png')
+        }
         response = await fetch(apiUrl(connection.base_url, '/v1/images/edits'), {
           method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, body, credentials: 'omit', signal: controller.signal,
         })
@@ -1492,7 +1997,20 @@ class BrowserRuntime implements StudioRuntime {
         response = await fetch(apiUrl(connection.base_url, '/v1/images/generations'), {
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: job.model, prompt: job.prompt, n: 1, ...(job.size ? { size: job.size } : {}), ...(payload.quality ? { quality: payload.quality } : {}) }),
+          body: JSON.stringify({
+            model: job.model,
+            prompt: job.prompt,
+            n: 1,
+            ...(job.size ? { size: job.size } : {}),
+            ...(payload.quality && payload.quality !== 'auto' ? { quality: payload.quality } : {}),
+            ...(outputFormat !== 'auto' ? { output_format: outputFormat } : {}),
+            ...(outputFormat === 'gif' ? {
+              ...(payload.frame_count ? { frame_count: Number(payload.frame_count) } : {}),
+              ...(payload.frame_duration_ms ? { frame_duration_ms: Number(payload.frame_duration_ms) } : {}),
+              ...(payload.gif_only !== false ? { gif_only: true } : {}),
+            } : {}),
+            ...(delivery === 'url' ? { response_format: 'url' } : delivery === 'b64' ? { response_format: 'b64_json' } : {}),
+          }),
           credentials: 'omit',
           signal: controller.signal,
         })
@@ -1503,13 +2021,13 @@ class BrowserRuntime implements StudioRuntime {
       const item = items[0]
       if (!item || typeof item !== 'object') throw new Error('接口响应中没有 data[0] 图片对象')
       if (typeof item.b64_json === 'string' && item.b64_json) {
-        return { blob: blobFromBase64(item.b64_json), protocol: 'openai' }
+        return { blob: blobFromBase64(item.b64_json), protocol, remoteUrl: httpUrl(item.url) }
       }
       const imageUrl = httpUrl(item.url)
       if (imageUrl) {
         const imageResponse = await fetch(imageUrl, { credentials: 'omit', signal: controller.signal })
         if (!imageResponse.ok) throw await this.generationError(imageResponse)
-        return { blob: await imageResponse.blob(), protocol: 'openai' }
+        return { blob: await imageResponse.blob(), protocol, remoteUrl: imageUrl }
       }
       throw new Error('接口响应中没有可用的 Base64 图片或 HTTP(S) 图片地址')
     } catch (error: any) {
@@ -1520,10 +2038,414 @@ class BrowserRuntime implements StudioRuntime {
     }
   }
 
+  private async agentSessions() {
+    const sessions = await this.db.getAll('agent_sessions') as Array<Record<string, any>>
+    sessions.sort((a, b) => String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at)))
+    return {
+      sessions: sessions.map((s) => ({
+        id: s.id,
+        title: s.title || '新对话',
+        engine: 'api',
+        model: s.model || '',
+        status: s.status || 'idle',
+        created_at: s.created_at || '',
+        updated_at: s.updated_at || '',
+        message_count: (s.messages || []).length,
+      })),
+      runtimes: [
+        { id: 'api', name: '小恐龙 Agent', available: true, description: '直连对话模型，支持流式思考、生图与视频工具调度' },
+      ],
+    }
+  }
+
+  private async getAgentSession(sessionId: string) {
+    const session = await this.db.get('agent_sessions', sessionId)
+    if (!session) throw new Error('对话不存在')
+    return session
+  }
+
+  private async approveAgentSession(sessionId: string, payload: Record<string, any>) {
+    const callId = String(payload.call_id || '')
+    const hit = callId ? this.pendingApprovals.get(callId) : [...this.pendingApprovals.values()].find((v) => v.sessionId === sessionId)
+    if (hit) {
+      hit.resolve(payload)
+    }
+    const session = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+    if (!session) throw new Error('对话不存在')
+    session.status = 'running'
+    session.updated_at = nowIso()
+    await this.db.put('agent_sessions', session)
+    return session
+  }
+
+  private async cancelAgentSession(sessionId: string) {
+    for (const [cid, pending] of this.pendingApprovals.entries()) {
+      if (pending.sessionId === sessionId) {
+        pending.resolve({ decision: 'cancel' })
+        this.pendingApprovals.delete(cid)
+      }
+    }
+    const aborter = this.agentAborters.get(sessionId)
+    if (aborter) {
+      aborter.abort()
+      this.agentAborters.delete(sessionId)
+    }
+    const session = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+    if (!session) throw new Error('对话不存在')
+    session.status = 'idle'
+    session.updated_at = nowIso()
+    const msgs = Array.isArray(session.messages) ? session.messages : []
+    const last = msgs[msgs.length - 1]
+    if (last && last.role === 'assistant' && last.status === 'streaming') {
+      last.status = 'stopped'
+      last.stopped = true
+      last.thinking_done = true
+      if (!last.content && !(last.jobs?.length)) last.content = '已停止生成'
+    }
+    await this.db.put('agent_sessions', session)
+    return session
+  }
+
+  private async deleteAgentSession(sessionId: string) {
+    const aborter = this.agentAborters.get(sessionId)
+    if (aborter) {
+      aborter.abort()
+      this.agentAborters.delete(sessionId)
+    }
+    await this.db.delete('agent_sessions', sessionId)
+    return { id: sessionId, deleted: true }
+  }
+
+  private async agentChat(payload: Record<string, any>) {
+    const message = String(payload.message || '').trim()
+    if (!message) throw new Error('请输入对话内容')
+    const model = String(payload.model || '').trim()
+    if (!model) throw new Error('请先选择一个对话模型')
+    const sid = String(payload.session_id || '') || randomId().slice(0, 16)
+    const now = nowIso()
+    const existing = await this.db.get('agent_sessions', sid) as Record<string, any> | undefined
+    const greetings = new Set(['你好', '您好', 'hi', 'hello', 'hey', '嗨', '在吗', '测试'])
+    const cleanInput = message.replace(/[!！?？.。,，~～]+$/g, '').trim()
+    const isGreeting = greetings.has(cleanInput.toLowerCase()) || cleanInput.length <= 2
+    const autoTitle = isGreeting ? '新对话' : message.replace(/^(帮我|请帮我|请|我想|我要)\s*/, '').split(/[\n。！？!?；;]/)[0].trim().slice(0, 18) || message.slice(0, 18)
+    const session: Record<string, any> = existing || {
+      id: sid,
+      title: autoTitle,
+      has_topic: !isGreeting,
+      engine: 'api',
+      model,
+      status: 'running',
+      created_at: now,
+      updated_at: now,
+      messages: [],
+    }
+    if (existing && !existing.has_topic && !isGreeting) {
+      session.title = autoTitle
+      session.has_topic = true
+    }
+    const assistantId = randomId().slice(0, 12)
+    session.model = model
+    session.status = 'running'
+    session.updated_at = now
+    session.messages.push({ id: randomId().slice(0, 12), role: 'user', content: message, asset_ids: payload.asset_ids || [], created_at: now })
+    session.messages.push({
+      id: assistantId,
+      role: 'assistant',
+      engine: 'api',
+      model,
+      status: 'streaming',
+      thinking: '',
+      thinking_done: false,
+      thinking_seconds: 0,
+      content: '',
+      tool_calls: [],
+      jobs: [],
+      stopped: false,
+      created_at: now,
+    })
+    await this.db.put('agent_sessions', session)
+    const controller = new AbortController()
+    this.agentAborters.set(sid, controller)
+    void this.runBrowserAgentTurn(sid, assistantId, model, payload.connection_id, controller, Boolean(payload.auto_approve)).finally(() => {
+      if (this.agentAborters.get(sid) === controller) this.agentAborters.delete(sid)
+    })
+    return session
+  }
+
+  private async runBrowserAgentTurn(sessionId: string, assistantId: string, model: string, connectionId: unknown, controller: AbortController, initialAutoApprove = false) {
+    const updateLive = async (patch: Record<string, any>) => {
+      const s = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      if (!s) return
+      const target = (s.messages || []).find((m: any) => m.id === assistantId)
+      if (target) Object.assign(target, patch)
+      s.updated_at = nowIso()
+      await this.db.put('agent_sessions', s)
+    }
+
+    try {
+      const { connection, apiKey } = await this.resolveConnection(connectionId, model)
+      const session = await this.db.get('agent_sessions', sessionId) as Record<string, any>
+      const snap = await this.settingsSnapshot()
+      const preferredImg = (snap.keyring?.image_models || []).find((m: string) => ['gpt-image-2.5', 'gpt-image-2', 'seedream-5.5', 'nano-banana-pro'].includes(m))
+        || snap.keyring?.image_models?.[0]
+        || 'gpt-image-2'
+      const preferredVid = snap.keyring?.video_models?.[0] || 'seedance2.5'
+      const tools = [
+        {
+          type: 'function',
+          function: {
+            name: 'fetch_webpage',
+            description: '读取指定公网 http/https 网页的正文内容',
+            parameters: {
+              type: 'object',
+              properties: { url: { type: 'string' } },
+              required: ['url'],
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'search_prompt_library',
+            description: '检索内置精选提示词库模板（如手绘地图、海报、摄影等）',
+            parameters: {
+              type: 'object',
+              properties: { keyword: { type: 'string' }, limit: { type: 'integer' } },
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'generate_image',
+            description: '提交生图任务',
+            parameters: {
+              type: 'object',
+              properties: { prompt: { type: 'string' }, model: { type: 'string' }, aspect_ratio: { type: 'string' }, count: { type: 'integer' } },
+              required: ['prompt'],
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'generate_video',
+            description: '提交视频生成任务',
+            parameters: {
+              type: 'object',
+              properties: { prompt: { type: 'string' }, model: { type: 'string' }, seconds: { type: 'integer' }, resolution: { type: 'string' }, aspect_ratio: { type: 'string' } },
+              required: ['prompt'],
+            },
+          },
+        },
+      ]
+      const historyMsgs = (session.messages || [])
+        .filter((m: any) => m.id !== assistantId && String(m.content || '').trim() && !m.is_error)
+        .slice(-14)
+        .map((m: any) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') }))
+      const messages: Array<Record<string, any>> = [
+        { role: 'system', content: '你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作助手，可自然解答问题，并在用户需要时调用 generate_image 出图、调用 generate_video 出视频。回复简洁清晰。' },
+        ...historyMsgs,
+      ]
+      const createdJobs: Array<Record<string, any>> = []
+      const traces: Array<Record<string, any>> = []
+      let accumulatedText = ''
+      let accumulatedThinking = ''
+
+      for (let step = 0; step < 3; step += 1) {
+        const res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+          body: JSON.stringify({ model, messages, tools, stream: true }),
+          credentials: 'omit',
+          signal: controller.signal,
+        })
+        if (!res.ok) throw await responseError(res)
+
+        const ctype = (res.headers.get('Content-Type') || '').toLowerCase()
+        let stepRaw = ''
+        let stepReasoning = ''
+        const toolAccum = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>()
+        let thinkStart = 0
+
+        if (ctype.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader()
+          let buf = ''
+          let lastFlush = 0
+          while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buf += decoder.decode(value, { stream: true })
+            const lines = buf.split('\n')
+            buf = lines.pop() || ''
+            for (const rawLine of lines) {
+              const line = rawLine.trim()
+              if (!line.startsWith('data:')) continue
+              const dataStr = line.slice(5).trim()
+              if (!dataStr || dataStr === '[DONE]') continue
+              try {
+                const chunk = JSON.parse(dataStr)
+                const delta = chunk?.choices?.[0]?.delta || {}
+                const rPiece = delta.reasoning_content || delta.reasoning || delta.thinking || ''
+                if (typeof rPiece === 'string' && rPiece) {
+                  if (!thinkStart) thinkStart = performance.now()
+                  stepReasoning += rPiece
+                }
+                if (typeof delta.content === 'string' && delta.content) stepRaw += delta.content
+                if (Array.isArray(delta.tool_calls)) {
+                  for (const tc of delta.tool_calls) {
+                    const idx = Number(tc?.index || 0)
+                    const cur = toolAccum.get(idx) || { id: '', type: 'function', function: { name: '', arguments: '' } }
+                    if (tc?.id) cur.id = String(tc.id)
+                    if (tc?.function?.name) cur.function.name += String(tc.function.name)
+                    if (tc?.function?.arguments) cur.function.arguments += String(tc.function.arguments)
+                    toolAccum.set(idx, cur)
+                  }
+                }
+              } catch {}
+            }
+            const nowMs = performance.now()
+            if (nowMs - lastFlush > 90) {
+              lastFlush = nowMs
+              await updateLive({
+                thinking: [accumulatedThinking, stepReasoning].filter(Boolean).join('\n\n'),
+                thinking_seconds: thinkStart ? Math.round((nowMs - thinkStart) / 100) / 10 : 0,
+                thinking_done: Boolean(stepRaw || toolAccum.size),
+                content: [accumulatedText, stepRaw].filter(Boolean).join('\n\n'),
+              })
+            }
+          }
+        } else {
+          const data = await res.json()
+          const msg = data?.choices?.[0]?.message || {}
+          stepReasoning = String(msg.reasoning_content || msg.reasoning || msg.thinking || '')
+          stepRaw = String(msg.content || '')
+          if (Array.isArray(msg.tool_calls)) {
+            msg.tool_calls.forEach((tc: any, i: number) => toolAccum.set(i, tc))
+          }
+        }
+
+        if (stepReasoning) accumulatedThinking = [accumulatedThinking, stepReasoning].filter(Boolean).join('\n\n')
+        if (stepRaw.trim()) accumulatedText = [accumulatedText, stepRaw.trim()].filter(Boolean).join('\n\n')
+        const calls = [...toolAccum.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => ({
+          ...v,
+          id: v.id || `call_${randomId().slice(0, 8)}`,
+        })).filter((c) => c.function?.name)
+
+        if (!calls.length) break
+        messages.push({ role: 'assistant', content: stepRaw || '', tool_calls: calls })
+        let autoApprove = initialAutoApprove
+        for (const call of calls) {
+          const fnName = String(call?.function?.name || '')
+          const callId = String(call?.id || `call_${randomId().slice(0, 8)}`)
+          let args = (() => { try { return JSON.parse(call?.function?.arguments || '{}') } catch { return {} } })()
+          if (fnName === 'generate_image' && !args.model) args.model = preferredImg
+          if (fnName === 'generate_video' && !args.model) args.model = preferredVid
+          const traceEntry: Record<string, any> = { id: callId, name: fnName, arguments: args, status: autoApprove ? 'running' : 'awaiting_approval', output: null }
+          traces.push(traceEntry)
+
+          if (!autoApprove && (fnName === 'generate_image' || fnName === 'generate_video')) {
+            const waitingSess = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+            if (waitingSess) {
+              waitingSess.status = 'awaiting_approval'
+              const tMsg = (waitingSess.messages || []).find((m: any) => m.id === assistantId)
+              if (tMsg) tMsg.tool_calls = [...traces]
+              await this.db.put('agent_sessions', waitingSess)
+            }
+            const decisionPayload = await new Promise<any>((resolve) => {
+              this.pendingApprovals.set(callId, { sessionId, resolve })
+            })
+            this.pendingApprovals.delete(callId)
+            if (decisionPayload?.decision === 'cancel' || controller.signal.aborted) return
+            if (decisionPayload?.auto_approve) autoApprove = true
+            if (decisionPayload?.arguments && typeof decisionPayload.arguments === 'object') {
+              args = { ...args, ...decisionPayload.arguments }
+              traceEntry.arguments = args
+            }
+            if (decisionPayload?.decision === 'reject') {
+              traceEntry.status = 'rejected'
+              const rejOut = { rejected: true, note: '用户取消了本次工具调用' }
+              traceEntry.output = rejOut
+              await updateLive({ tool_calls: [...traces] })
+              messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify(rejOut) })
+              continue
+            }
+          }
+
+          traceEntry.status = 'running'
+          await updateLive({ tool_calls: [...traces] })
+          let out: Record<string, any> = { error: 'unknown tool' }
+          if (fnName === 'fetch_webpage' && args.url) {
+            try {
+              const r = await fetch(`https://r.jina.ai/${String(args.url).trim()}`, { credentials: 'omit', signal: controller.signal })
+              const txt = (await r.text()).slice(0, 7000)
+              out = { ok: true, url: args.url, content: txt }
+            } catch (e: any) {
+              out = { error: String(e?.message || e) }
+            }
+          } else if (fnName === 'search_prompt_library') {
+            const lib = await this.loadPromptLibrary()
+            const kw = String(args.keyword || '').trim().toLowerCase()
+            const matched = (lib.items || [])
+              .filter((it) => !kw || `${it.title} ${it.prompt} ${it.category || ''}`.toLowerCase().includes(kw))
+              .slice(0, Math.max(1, Math.min(6, Number(args.limit) || 5)))
+              .map((it) => ({ id: it.id, title: it.title, category: it.category || '', prompt: String(it.prompt || '').slice(0, 1500) }))
+            out = { ok: true, keyword: kw, count: matched.length, prompts: matched }
+          } else if (fnName === 'generate_image' && args.prompt) {
+            const job = await this.createJob({ media_type: 'image', model: args.model || preferredImg, prompt: args.prompt, count: args.count || 1, concurrency: 1 })
+            createdJobs.push({ id: job.id, media_type: 'image', model: job.model, prompt: args.prompt })
+            out = { ok: true, job_id: job.id, model: job.model, status: job.status }
+          } else if (fnName === 'generate_video' && args.prompt) {
+            const job = await this.createJob({ media_type: 'video', model: args.model || preferredVid, prompt: args.prompt, seconds: args.seconds || 5, resolution: args.resolution || '720p', aspect_ratio: args.aspect_ratio || '16:9' })
+            createdJobs.push({ id: job.id, media_type: 'video', model: job.model, prompt: args.prompt })
+            out = { ok: true, job_id: job.id, model: job.model, status: job.status }
+          }
+          traceEntry.status = out.error ? 'error' : 'done'
+          traceEntry.output = out
+          await updateLive({ tool_calls: [...traces], jobs: [...createdJobs] })
+          messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify(out) })
+        }
+      }
+
+      const updated = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      if (!updated) return
+      updated.status = 'idle'
+      updated.updated_at = nowIso()
+      const target = (updated.messages || []).find((m: any) => m.id === assistantId)
+      if (target) {
+        Object.assign(target, {
+          status: 'done',
+          thinking: accumulatedThinking,
+          thinking_done: true,
+          content: accumulatedText || (createdJobs.length ? '已为你提交创作任务，下方卡片可实时查看渲染进度。' : ''),
+          tool_calls: traces,
+          jobs: createdJobs,
+        })
+      }
+      await this.db.put('agent_sessions', updated)
+    } catch (error: any) {
+      if (controller.signal.aborted || error?.name === 'AbortError') return
+      const updated = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      if (!updated) return
+      updated.status = 'error'
+      updated.updated_at = nowIso()
+      const target = (updated.messages || []).find((m: any) => m.id === assistantId)
+      if (target) {
+        Object.assign(target, {
+          status: 'error',
+          is_error: true,
+          thinking_done: true,
+          content: target.content || `请求失败：${error?.message || error}`,
+        })
+      }
+      await this.db.put('agent_sessions', updated)
+    }
+  }
+
   private async generationError(response: Response) {
     const error: any = await responseError(response)
     error.transient = response.status === 429 || response.status >= 500
-    return error
+    throw error
   }
 }
 

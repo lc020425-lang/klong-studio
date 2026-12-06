@@ -88,7 +88,7 @@ Windows 用户通常选择 Windows 安装包。安装完成后启动 CC Switch�
 CC Switch 配置只负责 Codex 主模型。如果还要让 Codex 调用小恐龙图片模型，请把下面这句话发送给 Codex：
 
 ```text
-请从 https://github.com/yukkcat/klong-skills/tree/main/skills/klong-image 安装这个 Skill。
+请从 https://github.com/yukkcat/klong-studio/tree/main/skills/klong-image 安装这个 Skill。
 ```
 
 安装后按照项目首页配置 `KLONG_API_KEY`，然后可以直接输入：

@@ -12,6 +12,20 @@ export default defineConfig({
         entryFileNames: 'assets/index.js',
         chunkFileNames: 'assets/[name].js',
         assetFileNames: 'assets/[name][extname]',
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('highlight.js') || id.includes('markdown-it') || id.includes('dompurify')) {
+              return 'vendor-markdown'
+            }
+            if (id.includes('jszip') || id.includes('idb')) {
+              return 'vendor-storage'
+            }
+            if (id.includes('/vue') || id.includes('@vue/') || id.includes('@iconify')) {
+              return 'vendor-vue'
+            }
+          }
+          return undefined
+        },
       },
     },
   },

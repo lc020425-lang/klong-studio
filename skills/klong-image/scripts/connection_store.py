@@ -1,13 +1,15 @@
-"""Shared secure connection storage for the CLI and Prompt Studio."""
+"""Shared secure connection storage and group keyring routing for CLI and Klong Studio."""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
+import secrets
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 from urllib.parse import urlparse
 
 
@@ -58,7 +60,7 @@ def load_dotenv(
     environment = os.environ if environ is None else environ
     if paths is None:
         candidates = [Path.cwd() / ".env", SKILL_DIR / ".env"]
-        repository_root = SKILL_DIR.parents[1]
+        repository_root = SKILL_DIR.parents[1] if len(SKILL_DIR.parents) >= 2 else SKILL_DIR
         if (repository_root / ".env.example").is_file():
             candidates.append(repository_root / ".env")
     else:
@@ -97,6 +99,7 @@ DEFAULT_MODEL = "gpt-image-2"
 ENVIRONMENT_CONNECTION_ID = "environment"
 CACHE_DIR = Path(os.environ.get("KLONG_STUDIO_HOME", Path.home() / ".klong-image")).expanduser()
 SETTINGS_PATH = CACHE_DIR / "settings.json"
+POSIX_MASTER_KEY_PATH = CACHE_DIR / ".master.key"
 
 
 def resolve_output_directory(
@@ -150,8 +153,6 @@ def validate_base_url(value: object) -> str:
         raise ValueError("API 地址必须使用 HTTPS；本机 localhost 可使用 HTTP")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("API 地址不能包含账号、查询参数或片段")
-    # Klong documents both the service root and the OpenAI SDK base URL. Store
-    # one canonical service root so callers can safely append /v1 or /v1beta.
     if parsed.path.rstrip("/").lower().endswith("/v1"):
         url = url[:-3].rstrip("/")
     return url
@@ -159,7 +160,7 @@ def validate_base_url(value: object) -> str:
 
 def protect_windows_secret(value: str) -> str:
     if os.name != "nt":
-        raise OSError("secure persistent storage is unavailable")
+        raise OSError("Windows DPAPI is unavailable on this platform")
     import ctypes
     from ctypes import wintypes
 
@@ -173,7 +174,7 @@ def protect_windows_secret(value: str) -> str:
     crypt32 = ctypes.windll.crypt32
     if not crypt32.CryptProtectData(
         ctypes.byref(input_blob),
-        "小恐龙图像工作台",
+        "小恐龙创作工作台",
         None,
         None,
         None,
@@ -219,6 +220,74 @@ def unprotect_windows_secret(value: str) -> str:
     return decrypted.decode("utf-8")
 
 
+def _posix_master_key(master_path: Path = POSIX_MASTER_KEY_PATH) -> bytes:
+    master_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        raw = base64.b64decode(master_path.read_text(encoding="ascii").strip(), validate=True)
+        if len(raw) == 32:
+            return raw
+    except (OSError, ValueError):
+        pass
+    key = secrets.token_bytes(32)
+    temp = master_path.with_name(f".{master_path.name}.{secrets.token_hex(4)}.tmp")
+    temp.write_text(base64.b64encode(key).decode("ascii"), encoding="ascii")
+    try:
+        os.chmod(temp, 0o600)
+        temp.replace(master_path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return key
+
+
+def _stream_xor(data: bytes, master_key: bytes, nonce: bytes) -> bytes:
+    out = bytearray(len(data))
+    counter = 0
+    offset = 0
+    while offset < len(data):
+        block = hashlib.sha256(master_key + nonce + counter.to_bytes(4, "big")).digest()
+        chunk = data[offset:offset + len(block)]
+        for idx, b in enumerate(chunk):
+            out[offset + idx] = b ^ block[idx]
+        offset += len(chunk)
+        counter += 1
+    return bytes(out)
+
+
+def protect_local_secret(value: str, master_path: Path = POSIX_MASTER_KEY_PATH) -> tuple[str, str]:
+    """Persistently protect an API key on Windows (DPAPI) or macOS/Linux (0600 local keybox)."""
+    if os.name == "nt":
+        return "dpapi", protect_windows_secret(value)
+    master = _posix_master_key(master_path)
+    nonce = secrets.token_bytes(16)
+    plaintext = value.encode("utf-8")
+    cipher = _stream_xor(plaintext, master, nonce)
+    mac = hashlib.sha256(master + b"mac" + nonce + cipher).digest()[:16]
+    envelope = base64.b64encode(nonce + mac + cipher).decode("ascii")
+    return "keybox", envelope
+
+
+def unprotect_local_secret(connection: Mapping[str, Any], master_path: Path = POSIX_MASTER_KEY_PATH) -> str:
+    """Recover a persisted API key from connection metadata."""
+    if os.name == "nt" and connection.get("api_key_dpapi"):
+        return unprotect_windows_secret(clean(connection.get("api_key_dpapi"))).strip()
+    envelope = clean(connection.get("api_key_keybox"))
+    if not envelope:
+        return ""
+    raw = base64.b64decode(envelope, validate=True)
+    if len(raw) <= 32:
+        raise ValueError("corrupted local secret envelope")
+    nonce, mac, cipher = raw[:16], raw[16:32], raw[32:]
+    master = _posix_master_key(master_path)
+    expected_mac = hashlib.sha256(master + b"mac" + nonce + cipher).digest()[:16]
+    if not secrets.compare_digest(mac, expected_mac):
+        raise ValueError("local secret authentication failed")
+    return _stream_xor(cipher, master, nonce).decode("utf-8").strip()
+
+
+def persistent_storage_supported() -> bool:
+    return True
+
+
 def _load_settings(settings_path: Path) -> dict:
     try:
         data = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -231,7 +300,7 @@ def _stored_connections(data: dict) -> list[dict]:
     raw_connections = data.get("connections")
     if isinstance(raw_connections, list):
         return [item for item in raw_connections if isinstance(item, dict)]
-    legacy_fields = {"base_url", "default_model", "api_key_dpapi"}
+    legacy_fields = {"base_url", "default_model", "api_key_dpapi", "api_key_keybox"}
     if not legacy_fields.intersection(data):
         return []
     return [{
@@ -240,6 +309,7 @@ def _stored_connections(data: dict) -> list[dict]:
         "base_url": data.get("base_url") or DEFAULT_BASE_URL,
         "default_model": data.get("default_model") or DEFAULT_MODEL,
         "api_key_dpapi": data.get("api_key_dpapi", ""),
+        "api_key_keybox": data.get("api_key_keybox", ""),
     }]
 
 
@@ -255,7 +325,7 @@ def active_connection_id(
     data: dict,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """Return the connection selected by both Prompt Studio and direct CLI calls."""
+    """Return the connection selected by both Klong Studio and direct CLI calls."""
     environment = os.environ if environ is None else environ
     connections = _stored_connections(data)
     selected_id = clean(data.get("active_connection_id"))
@@ -268,13 +338,25 @@ def active_connection_id(
     return clean(connections[0].get("id")) if connections else ""
 
 
+def _connection_has_model(connection: Mapping[str, Any], model: str) -> bool:
+    target = model.strip().lower()
+    if not target:
+        return False
+    for field in ("all_models", "models", "video_models", "chat_models"):
+        items = connection.get(field)
+        if isinstance(items, list) and any(clean(item).lower() == target for item in items):
+            return True
+    return False
+
+
 def resolve_cli_connection(
     settings_path: Path = SETTINGS_PATH,
     environ: Mapping[str, str] | None = None,
     process_connection_id: object = "",
     process_connection_name: object = "",
-) -> dict[str, str]:
-    """Resolve the connection selected in Prompt Studio's shared settings."""
+    target_model: object = "",
+) -> dict[str, Any]:
+    """Resolve the active connection or auto-match across the saved Klong group keyring."""
     environment = os.environ if environ is None else environ
     snapshot_id = clean(process_connection_id)
     if snapshot_id:
@@ -287,39 +369,66 @@ def resolve_cli_connection(
             "api_key": process_key,
             "base_url": validate_base_url(environment.get("KLONG_BASE_URL") or DEFAULT_BASE_URL),
             "default_model": clean(environment.get("KLONG_DEFAULT_MODEL") or DEFAULT_MODEL)[:120],
+            "m2a_protocol": os.environ.get("KLONG_M2A_PROTOCOL", "") == "1",
             "source": "process_snapshot",
         }
 
     data = _load_settings(settings_path)
     connections = _stored_connections(data)
     selected_id = active_connection_id(data, environment)
+    model_name = clean(target_model)
+    auto_route = data.get("auto_route_groups", True) is not False
 
     if selected_id == ENVIRONMENT_CONNECTION_ID:
         environment_key = str(environment.get("KLONG_API_KEY", "")).strip()
         if not environment_key:
             raise ValueError("环境变量连接缺少 KLONG_API_KEY")
-        return {
-            "id": ENVIRONMENT_CONNECTION_ID,
-            "name": "环境变量",
-            "api_key": environment_key,
-            "base_url": validate_base_url(environment.get("KLONG_BASE_URL") or DEFAULT_BASE_URL),
-            "default_model": clean(environment.get("KLONG_DEFAULT_MODEL") or DEFAULT_MODEL)[:120],
-            "source": "environment",
-        }
+        env_models = data.get("environment_all_models") or data.get("environment_models") or []
+        if not (auto_route and model_name and env_models and not any(clean(m).lower() == model_name.lower() for m in env_models)):
+            return {
+                "id": ENVIRONMENT_CONNECTION_ID,
+                "name": "环境变量",
+                "api_key": environment_key,
+                "base_url": validate_base_url(environment.get("KLONG_BASE_URL") or DEFAULT_BASE_URL),
+                "default_model": clean(environment.get("KLONG_DEFAULT_MODEL") or DEFAULT_MODEL)[:120],
+                "m2a_protocol": False,
+                "source": "environment",
+            }
 
     active = next((item for item in connections if clean(item.get("id")) == selected_id), None)
-    if not active:
-        raise ValueError("未找到 API Key，请先在小恐龙图像工作台中添加连接")
 
-    encrypted = clean(active.get("api_key_dpapi"))
-    if not encrypted:
-        raise ValueError("当前连接没有可供 Codex 读取的持久化 API Key")
+    # Auto-route across saved group keyring if active connection lacks target_model
+    if auto_route and model_name:
+        active_synced = bool(active and (active.get("all_models") or active.get("models")))
+        if not active or (active_synced and not _connection_has_model(active, model_name)):
+            for candidate in connections:
+                if _connection_has_model(candidate, model_name):
+                    try:
+                        if unprotect_local_secret(candidate):
+                            active = candidate
+                            break
+                    except (OSError, ValueError):
+                        continue
+
+    if not active:
+        if environment_connection_available(environment) and str(environment.get("KLONG_API_KEY", "")).strip():
+            return {
+                "id": ENVIRONMENT_CONNECTION_ID,
+                "name": "环境变量",
+                "api_key": str(environment.get("KLONG_API_KEY", "")).strip(),
+                "base_url": validate_base_url(environment.get("KLONG_BASE_URL") or DEFAULT_BASE_URL),
+                "default_model": clean(environment.get("KLONG_DEFAULT_MODEL") or DEFAULT_MODEL)[:120],
+                "m2a_protocol": False,
+                "source": "environment",
+            }
+        raise ValueError("未找到 API Key，请先在小恐龙创作工作台中添加连接")
+
     try:
-        api_key = unprotect_windows_secret(encrypted).strip()
+        api_key = unprotect_local_secret(active)
     except (OSError, ValueError) as exc:
         raise ValueError("无法解密当前连接的 API Key，请在工作台中重新保存") from exc
     if not api_key:
-        raise ValueError("当前系统无法读取网页连接，请设置 KLONG_API_KEY")
+        raise ValueError("当前连接没有已保存的 API Key，请在工作台中配置或设置 KLONG_API_KEY")
 
     return {
         "id": clean(active.get("id")) or "default",
@@ -327,5 +436,6 @@ def resolve_cli_connection(
         "api_key": api_key,
         "base_url": validate_base_url(active.get("base_url") or DEFAULT_BASE_URL),
         "default_model": clean(active.get("default_model") or DEFAULT_MODEL)[:120],
+        "m2a_protocol": bool(active.get("m2a_protocol")),
         "source": "secure_storage",
     }

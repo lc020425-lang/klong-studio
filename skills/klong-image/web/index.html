@@ -1,18 +1,25 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="klong-token" content="__KLONG_TOKEN__" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='.9em' font-size='56'%3E%F0%9F%A6%95%3C/text%3E%3C/svg%3E" />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/logo.png" />
     <script>
       try {
-        if (localStorage.getItem('klong-prompt-studio-theme') === 'dark') {
-          document.documentElement.dataset.theme = 'dark'
-        }
-      } catch {}
+        var saved = localStorage.getItem('klong-studio-theme-v2')
+        var theme = saved === 'light' ? 'light' : 'dark'
+        document.documentElement.dataset.theme = theme
+        document.documentElement.style.colorScheme = theme
+      } catch (e) {
+        document.documentElement.dataset.theme = 'dark'
+        document.documentElement.style.colorScheme = 'dark'
+      }
     </script>
-    <title>小恐龙图像工作台</title>
+    <title>小恐龙工作台</title>
   </head>
   <body><div id="app"></div><script type="module" src="/src/main.ts"></script></body>
 </html>
