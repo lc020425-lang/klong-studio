@@ -813,6 +813,21 @@
               </div>
             </div>
 
+            <div v-if="form.count > 1" class="ka-field">
+              <div class="ka-label">
+                <span>并发策略</span>
+                <small style="font-weight: 400; color: var(--st-text-3)">实际并发 {{ resolveConcurrencyChoice(form.model, form.count, concurrencyMode) }}</small>
+              </div>
+              <SegmentedTabs
+                v-model="concurrencyMode"
+                :options="concurrencyModeOptions"
+                variant="capsule"
+                size="sm"
+                block
+                aria-label="并发策略"
+              />
+            </div>
+
             <div class="ka-field-row">
               <div class="ka-field" style="flex: 1; min-width: 0">
                 <div class="ka-label"><span>输出格式</span></div>
@@ -1464,6 +1479,8 @@
       :storage-status="storageStatus"
       :storage-draft-path="storageDraftPath"
       :storage-busy="storageBusy"
+      :request-timeout="requestTimeout"
+      :network-retries="networkRetries"
       :update-status="updateStatus"
       :update-available="updateAvailable"
       :updating-system="updatingSystem"
@@ -1483,6 +1500,8 @@
       @save-folder="saveStorageFolder"
       @persist-browser="persistBrowserStorage"
       @clear-browser="clearBrowserWorkspace"
+      @update:request-timeout="setRequestTimeout($event)"
+      @update:network-retries="setNetworkRetries($event)"
       @check-updates="checkForUpdates(true)"
       @run-update="runOneClickUpdate"
     />
@@ -1968,6 +1987,12 @@ const imageCountTabOptions: TabOption<number>[] = [1, 2, 4, 8].map((n) => ({
   value: n,
   label: `${n} 张`,
 }))
+const concurrencyModeOptions: TabOption<string>[] = [
+  { value: 'auto', label: '自动推荐' },
+  { value: '1', label: '1 串行' },
+  { value: '2', label: '2 并发' },
+  { value: 'all', label: '全并发' },
+]
 const outputFormatOptions = computed<SelectOption[]>(() => {
   const base: SelectOption[] = [
     { value: 'auto', label: '自动格式' },
@@ -3656,10 +3681,48 @@ function insertVideoRefTag() {
 }
 
 // Image Job
+const netPrefsStorageKey = 'klong-studio-net-prefs-v1'
+const initialNetPrefs = (() => {
+  try { return JSON.parse(window.localStorage.getItem(netPrefsStorageKey) || '{}') || {} } catch { return {} }
+})()
+const requestTimeout = ref<number>([300, 600, 900, 1200].includes(Number(initialNetPrefs.timeout)) ? Number(initialNetPrefs.timeout) : 600)
+const networkRetries = ref<number>([0, 1, 2].includes(Number(initialNetPrefs.retries)) ? Number(initialNetPrefs.retries) : 1)
+const concurrencyMode = ref<string>(['auto', '1', '2', 'all'].includes(String(initialNetPrefs.concurrencyMode)) ? String(initialNetPrefs.concurrencyMode) : 'auto')
+
+function saveNetPrefs() {
+  try {
+    window.localStorage.setItem(netPrefsStorageKey, JSON.stringify({
+      timeout: requestTimeout.value,
+      retries: networkRetries.value,
+      concurrencyMode: concurrencyMode.value,
+    }))
+  } catch {}
+}
+
+function setRequestTimeout(v: number) {
+  requestTimeout.value = [300, 600, 900, 1200].includes(v) ? v : 600
+  saveNetPrefs()
+}
+
+function setNetworkRetries(v: number) {
+  networkRetries.value = [0, 1, 2].includes(v) ? v : 1
+  saveNetPrefs()
+}
+
+watch(concurrencyMode, () => saveNetPrefs())
+
 function recommendedImageConcurrency(modelId: string, count: number): number {
   const low = String(modelId || '').toLowerCase()
   if (low.startsWith('gpt-image-')) return 1
   return Math.max(1, Math.min(count, 2))
+}
+
+function resolveConcurrencyChoice(modelId: string, count: number, mode: string): number {
+  const c = Math.max(1, Number(count) || 1)
+  if (mode === '1') return 1
+  if (mode === '2') return Math.min(c, 2)
+  if (mode === 'all') return c
+  return recommendedImageConcurrency(modelId, c)
 }
 
 function normalizeModel() {
@@ -3737,7 +3800,9 @@ async function createJob() {
         image_size: (isGeminiModel.value || !form.size) ? form.image_size : '',
         quality: (qualities.length && form.quality !== 'auto') ? form.quality : '',
         count,
-        concurrency: recommendedImageConcurrency(form.model, count),
+        concurrency: resolveConcurrencyChoice(form.model, count, concurrencyMode.value),
+        timeout: requestTimeout.value,
+        retries: networkRetries.value,
         input_images: inputImageData,
         ...(maskImageData ? { mask_image: maskImageData } : {}),
         ...(form.output_format === 'gif'

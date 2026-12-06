@@ -171,6 +171,38 @@
                 </div>
               </template>
             </div>
+
+            <div class="ka-field" style="margin-top: 4px">
+              <div class="ka-label">
+                <span>单次请求超时上限</span>
+                <small style="font-weight: 400; color: var(--st-text-3)">当前 {{ requestTimeout }} 秒</small>
+              </div>
+              <SegmentedTabs
+                :model-value="requestTimeout"
+                :options="timeoutOptions"
+                variant="capsule"
+                size="sm"
+                block
+                aria-label="请求超时上限"
+                @update:model-value="$emit('update:requestTimeout', Number($event))"
+              />
+            </div>
+
+            <div class="ka-field">
+              <div class="ka-label">
+                <span>网络断连自动重试</span>
+                <small style="font-weight: 400; color: var(--st-text-3)">仅针对连接中断与网关 5xx</small>
+              </div>
+              <SegmentedTabs
+                :model-value="networkRetries"
+                :options="retryOptions"
+                variant="capsule"
+                size="sm"
+                block
+                aria-label="网络断连自动重试"
+                @update:model-value="$emit('update:networkRetries', Number($event))"
+              />
+            </div>
           </div>
 
           <!-- TAB 3: UPDATES -->
@@ -219,6 +251,8 @@ const props = defineProps<{
   storageStatus: Record<string, any>
   storageDraftPath: string
   storageBusy: boolean
+  requestTimeout: number
+  networkRetries: number
   updateStatus: { latestVersion: string; checking: boolean; checked: boolean; error: string }
   updateAvailable: boolean
   updatingSystem: boolean
@@ -241,15 +275,30 @@ defineEmits<{
   (e: 'save-folder'): void
   (e: 'persist-browser'): void
   (e: 'clear-browser'): void
+  (e: 'update:requestTimeout', v: number): void
+  (e: 'update:networkRetries', v: number): void
   (e: 'check-updates'): void
   (e: 'run-update'): void
 }>()
 
 const modalTabOptions = computed(() => [
   { value: 'connections', label: '密钥', icon: 'lucide:key-round' },
-  { value: 'storage', label: '存储', icon: 'lucide:hard-drive' },
+  { value: 'storage', label: '存储与网络', icon: 'lucide:hard-drive' },
   { value: 'updates', label: '更新', icon: 'lucide:refresh-cw', dot: props.updateAvailable },
 ])
+
+const timeoutOptions = [
+  { value: 300, label: '300 秒' },
+  { value: 600, label: '600 秒' },
+  { value: 900, label: '900 秒' },
+  { value: 1200, label: '1200 秒' },
+]
+
+const retryOptions = [
+  { value: 0, label: '不重试' },
+  { value: 1, label: '重试 1 次' },
+  { value: 2, label: '重试 2 次' },
+]
 
 const isCustomGateway = computed(() => {
   const url = String(props.connectionForm.base_url || '').trim().toLowerCase()

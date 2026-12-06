@@ -1887,8 +1887,20 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async generateWithRetry(job: Record<string, any>, payload: Record<string, any>, index: number) {
-    const generated = await this.generateOne(job, payload)
-    return { ...generated, attempts: 1, index }
+    const maxRetries = Math.max(0, Math.min(3, Number(payload.retries ?? 0)))
+    let lastErr: any = null
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
+      try {
+        const generated = await this.generateOne(job, payload)
+        return { ...generated, attempts: attempt, index }
+      } catch (err: any) {
+        lastErr = err
+        err.attempts = attempt
+        if (!err?.transient || attempt > maxRetries) throw err
+        await new Promise((r) => window.setTimeout(r, 2500 * attempt))
+      }
+    }
+    throw lastErr
   }
 
   private async generateOne(job: Record<string, any>, payload: Record<string, any>): Promise<{ blob: Blob; protocol: string; remoteUrl?: string }> {
@@ -1896,8 +1908,9 @@ class BrowserRuntime implements StudioRuntime {
     const protocol = String(payload.protocol || (connection.m2a_protocol ? 'm2a' : imageModelProtocol(job.model) || 'openai'))
     const delivery = String(payload.delivery || 'auto').toLowerCase()
     const outputFormat = String(payload.output_format || 'auto').toLowerCase()
+    const timeoutMs = Math.max(120_000, Math.min(1_800_000, Number(payload.timeout || 600) * 1000))
     const controller = new AbortController()
-    const timeout = window.setTimeout(() => controller.abort(), 600_000)
+    const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
     try {
       const inputImages = Array.isArray(payload.input_images) ? payload.input_images as string[] : []
       const inputImageBlobs = Array.isArray(payload.input_image_blobs) ? payload.input_image_blobs as Blob[] : []

@@ -2265,6 +2265,9 @@ class Jobs:
             command += ["--last-frame", last_frame_url]
         if clean(job.get("remote_task_id")):
             command += ["--resume-task-id", clean(job.get("remote_task_id"))]
+        vid_timeout = _nonnegative_int(payload.get("timeout"), 0)
+        if vid_timeout >= 120:
+            command += ["--timeout", str(min(1800, vid_timeout))]
 
         started_at = now_iso()
         job.update(status="running", started_at=started_at, updated_at=started_at)
@@ -2532,6 +2535,12 @@ class Jobs:
                 command += ["--image-size", image_size]
         if quality and quality != "auto":
             command += ["--quality", quality]
+        img_timeout = _nonnegative_int(payload.get("timeout"), 0)
+        if img_timeout >= 120:
+            command += ["--timeout", str(min(1800, img_timeout))]
+        img_retries = _nonnegative_int(payload.get("retries"), -1)
+        if 0 <= img_retries <= 3:
+            command += ["--retries", str(img_retries)]
         for existing_path in payload.get("_asset_paths") or []:
             command += ["--input-image", str(existing_path)]
 
