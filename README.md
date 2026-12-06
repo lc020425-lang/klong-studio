@@ -7,7 +7,7 @@
 <p align="center">面向创作者与开发者的开源 AI 多智能体 + 全系图像生成 + 全系视频生成 + 提示词库一体化工作台 &amp; Agent Skills。</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.0.3-111827" alt="Version v1.0.3" />
+  <img src="https://img.shields.io/badge/version-v1.0.4-111827" alt="Version v1.0.4" />
   <img src="https://img.shields.io/badge/Vue-3.5-42b883?logo=vuedotjs&logoColor=white" alt="Vue 3.5" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Docker-Multi--Arch-2496ED?logo=docker&logoColor=white" alt="Docker Ready" />

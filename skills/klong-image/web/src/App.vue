@@ -2250,7 +2250,7 @@ const imageCountTabOptions: TabOption<number>[] = [1, 2, 4, 8].map((n) => ({
   label: `${n} 张`,
 }))
 const concurrencyModeOptions: TabOption<string>[] = [
-  { value: 'auto', label: '自动推荐' },
+  { value: 'auto', label: '自动并发' },
   { value: '1', label: '1 串行' },
   { value: '2', label: '2 并发' },
   { value: 'all', label: '全并发' },
@@ -4264,10 +4264,8 @@ function setNetworkRetries(v: number) {
 
 watch(concurrencyMode, () => saveNetPrefs())
 
-function recommendedImageConcurrency(modelId: string, count: number): number {
-  const low = String(modelId || '').toLowerCase()
-  if (low.startsWith('gpt-image-')) return 1
-  return Math.max(1, Math.min(count, 2))
+function recommendedImageConcurrency(_modelId: string, count: number): number {
+  return Math.max(1, Math.min(Number(count) || 1, 8))
 }
 
 function resolveConcurrencyChoice(modelId: string, count: number, mode: string): number {
