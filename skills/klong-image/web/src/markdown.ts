@@ -147,6 +147,86 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   return defaultLinkOpen(tokens, idx, options, env, self)
 }
 
+export function normalizeThinkingMarkdown(raw: string): string {
+  let text = String(raw || '').replace(/\r\n?/g, '\n').trim()
+  if (!text) return ''
+
+  // Split glued OpenAI / Codex reasoning summary chunks like `**标题A****标题B**`
+  text = text.replace(/\*\*([^\n*]+?)\*\*\s*(?=\*\*)/g, '**$1**\n\n')
+  // Split `**短标题**紧贴正文` onto clean lines when no punctuation separates them
+  text = text.replace(/(^|\n)\*\*([^\n*]{2,32}?)\*\*(?=[^\s\n*.,，。!！?？:：;；、)）\]])/g, '$1**$2**\n')
+
+  const blocks = text.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean)
+  if (!blocks.length) return ''
+
+  const milestoneRe = /^\*\*([^*\n]{1,64})\*\*$/
+  const allMilestones = blocks.length > 1 && blocks.every((b) => milestoneRe.test(b))
+
+  if (allMilestones) {
+    const deduped: string[] = []
+    for (const b of blocks) {
+      const title = (b.match(milestoneRe)?.[1] || '').trim()
+      if (!title) continue
+      const norm = title.replace(/^(我正|正在|先|接下来)/u, '').trim()
+      const prev = deduped[deduped.length - 1]
+      const prevNorm = prev ? prev.replace(/^(我正|正在|先|接下来)/u, '').trim() : ''
+      if (prev && (prev === title || (norm.length >= 4 && prevNorm === norm))) {
+        continue
+      }
+      deduped.push(title)
+    }
+    return deduped.map((t) => `- ${t}`).join('\n')
+  }
+
+  // Also collapse adjacent duplicate standalone bold milestones in mixed prose
+  const cleanedBlocks: string[] = []
+  let prevBoldNorm = ''
+  for (const b of blocks) {
+    const m = b.match(milestoneRe)
+    if (m) {
+      const title = m[1].trim()
+      const norm = title.replace(/^(我正|正在|先|接下来)/u, '').trim()
+      if (prevBoldNorm && (prevBoldNorm === title || (norm.length >= 4 && prevBoldNorm === norm))) {
+        continue
+      }
+      prevBoldNorm = norm || title
+      cleanedBlocks.push(`**${title}**`)
+    } else {
+      prevBoldNorm = ''
+      cleanedBlocks.push(b)
+    }
+  }
+  return cleanedBlocks.join('\n\n')
+}
+
+export function extractActiveThinkingHeadline(raw: string): string {
+  const norm = normalizeThinkingMarkdown(raw)
+  if (!norm) return ''
+  const boldMatches = [...norm.matchAll(/\*\*([^*\n]{2,40})\*\*/g)]
+  if (boldMatches.length) {
+    const lastTitle = boldMatches[boldMatches.length - 1][1].trim()
+    return lastTitle.length > 22 ? `${lastTitle.slice(0, 21)}…` : lastTitle
+  }
+  const lines = norm
+    .split('\n')
+    .map((l) => l.replace(/^[-*#>+\d.\s`]+/, '').replace(/\*\*/g, '').trim())
+    .filter(Boolean)
+  if (!lines.length) return ''
+  const tail = lines[lines.length - 1]
+  return tail.length > 22 ? `${tail.slice(0, 21)}…` : tail
+}
+
+export function renderThinkingHtml(raw: string, isStreaming = false): string {
+  const normalized = normalizeThinkingMarkdown(raw)
+  if (!normalized) return ''
+  const source = healStreamingMarkdown(normalized, isStreaming)
+  if (!source.trim()) return ''
+  const unsafeHtml = md.render(source)
+  return DOMPurify.sanitize(unsafeHtml, {
+    ADD_ATTR: ['target', 'rel', 'data-copy-code'],
+  })
+}
+
 export function renderMarkdownHtml(raw: string, isStreaming = false): string {
   const source = healStreamingMarkdown(raw, isStreaming)
   if (!source.trim()) return ''

@@ -755,6 +755,9 @@ function submitDecision(decision: 'approve' | 'reject') {
         aspect_ratio: approvalDraft.aspect_ratio,
         resolution: approvalDraft.resolution,
         count: approvalDraft.count,
+        ...(c.toolArgs?.output_format ? { output_format: c.toolArgs.output_format } : {}),
+        ...(c.toolArgs?.frame_count ? { frame_count: c.toolArgs.frame_count } : {}),
+        ...(c.toolArgs?.frame_duration_ms ? { frame_duration_ms: c.toolArgs.frame_duration_ms } : {}),
       }
   emit('approve-tool', {
     callId: c.callId,
@@ -867,10 +870,11 @@ const specCells = computed(() => {
     const ratio = j?.aspect_ratio || out.aspect_ratio || args.aspect_ratio || '1:1'
     const sizeOrRes = j?.size || j?.image_size || out.resolution || args.resolution || '高清'
     const count = j?.count || out.count || args.count || 1
+    const fmt = String(out.output_format || c.jobRef?.output_format || args.output_format || '').toUpperCase()
     return [
       { label: '图像模型', value: String(model) },
       { label: '画面规格', value: `${ratio} / ${sizeOrRes}` },
-      { label: '生成数量', value: `${count} 张` },
+      { label: fmt && fmt !== 'AUTO' ? '格式与数量' : '生成数量', value: fmt && fmt !== 'AUTO' ? `${fmt} / ${count} 张` : `${count} 张` },
     ]
   }
   return []

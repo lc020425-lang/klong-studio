@@ -47,7 +47,8 @@ STUDIO_AGENT_SYSTEM_PROMPT = """你是「小恐龙 Agent」，小恐龙工作台
 1. 当问题涉及实时资讯、近期动态、特定城市美食/景点攻略、最新技术/产品参数或不确定的事实时，主动先调用 `web_search` 联网检索；若用户给出了网页链接或需深读某条搜索结果，调用 `fetch_webpage` 提取正文后再回答或创作。
 2. 当用户想画信息图、手绘地图、海报、产品摄影、3D 图标等风格化作品时，可先调用 `search_prompt_library` 检索内置高质量提示词模板作为参考，将模板结构与用户主题融合润色后再调用 `generate_image`。
 3. 当用户明确要求画图、设计海报/分镜或改图时，调用 `generate_image` 提交生图任务；当要求生成视频或把作品转视频时，调用 `generate_video` 提交视频任务。除非用户明确点名模型，否则 `model` 参数留空交由工作台匹配或由用户审批选择。
-4. 普通问答或联网总结请使用清晰的 Markdown 排版（小标题、要点列表、链接来源或代码块），不要在用户没有生图/生视频需求时强行调用生图/视频工具。"""
+4. `gpt-image-2.6` 系列原生支持导出 `output_format="svg"`（矢量图，限纯文生图）和 `output_format="gif"`（多帧循环动图，可传 `frame_count` 与 `frame_duration_ms`）。若用户同时要求生成 SVG 与 GIF 两种格式，请分别发起两次独立的 `generate_image` 工具调用（一次 `output_format="svg"`，一次 `output_format="gif"`），不要合并成单次调用，也不要怀疑接口是否支持。
+5. 普通问答或联网总结请使用清晰的 Markdown 排版（小标题、要点列表、链接来源或代码块），不要在用户没有生图/生视频需求时强行调用生图/视频工具。"""
 
 OPENAI_TOOLS: list[dict[str, Any]] = [
     {
@@ -1849,6 +1850,17 @@ class AgentManager:
             res = _clean(args.get("resolution")).upper()
             args["resolution"] = res if res in {"1K", "2K", "4K"} else "1K"
             args["count"] = max(1, min(8, int(args.get("count") or 1)))
+            out_fmt = _clean(args.get("output_format")).lower()
+            if out_fmt in {"png", "jpeg", "webp", "gif", "svg"}:
+                args["output_format"] = out_fmt
+                if out_fmt in {"gif", "svg"} and not str(args.get("model") or "").lower().startswith("gpt-image-2.6"):
+                    if "gpt-image-2.6" in img_pool or not img_pool:
+                        args["model"] = "gpt-image-2.6"
+                if out_fmt == "gif":
+                    if args.get("frame_count"):
+                        args["frame_count"] = max(2, min(64, int(args.get("frame_count") or 16)))
+                    if args.get("frame_duration_ms"):
+                        args["frame_duration_ms"] = max(20, min(2000, int(args.get("frame_duration_ms") or 180)))
         elif name == "generate_video":
             vid_pool = self.available_video_models()
             req_m = _clean(args.get("model"))
@@ -2104,21 +2116,34 @@ class AgentManager:
             res = _clean(args.get("resolution")).upper()
             size = _ratio_tier_to_pixel_size(ratio, res) if ratio else ""
             count = max(1, min(8, int(args.get("count") or 1)))
+            out_fmt = _clean(args.get("output_format")).lower()
+            if out_fmt not in {"auto", "png", "jpeg", "webp", "gif", "svg"}:
+                out_fmt = "auto"
             ref_ids = [_clean(x) for x in (args.get("reference_asset_ids") or []) if _clean(x)]
+            if out_fmt == "svg":
+                ref_ids = []
+            job_payload: dict[str, Any] = {
+                "media_type": "image",
+                "model": img_model,
+                "connection_id": _clean(args.get("connection_id")),
+                "prompt": prompt,
+                "size": size,
+                "aspect_ratio": ratio,
+                "image_size": res if res in {"1K", "2K", "4K"} else "",
+                "output_format": out_fmt,
+                "count": count,
+                "concurrency": 1 if img_model.lower().startswith("gpt-image-") else min(2, count),
+                "reference_asset_ids": ref_ids,
+                "filename": "agent-image",
+            }
+            if out_fmt == "gif":
+                job_payload["gif_only"] = True
+                if int(args.get("frame_count") or 0) > 0:
+                    job_payload["frame_count"] = max(2, min(64, int(args["frame_count"])))
+                if int(args.get("frame_duration_ms") or 0) > 0:
+                    job_payload["frame_duration_ms"] = max(20, min(2000, int(args["frame_duration_ms"])))
             try:
-                job = self.dispatch_job({
-                    "media_type": "image",
-                    "model": img_model,
-                    "connection_id": _clean(args.get("connection_id")),
-                    "prompt": prompt,
-                    "size": size,
-                    "aspect_ratio": ratio,
-                    "image_size": res if res in {"1K", "2K", "4K"} else "",
-                    "count": count,
-                    "concurrency": 1 if img_model.lower().startswith("gpt-image-") else min(2, count),
-                    "reference_asset_ids": ref_ids,
-                    "filename": "agent-image",
-                })
+                job = self.dispatch_job(job_payload)
             except Exception as exc:
                 return {"error": str(exc)}
             created_jobs.append({
@@ -2130,6 +2155,7 @@ class AgentManager:
                 "prompt": prompt,
                 "aspect_ratio": ratio or "1:1",
                 "resolution": res or "1K",
+                "output_format": out_fmt if out_fmt != "auto" else "",
                 "size": size or job.get("size") or "",
                 "count": count,
             })
@@ -2142,6 +2168,7 @@ class AgentManager:
                 "connection_name": job.get("connection_name", ""),
                 "aspect_ratio": ratio or "1:1",
                 "resolution": res or "1K",
+                "output_format": out_fmt if out_fmt != "auto" else "",
                 "count": count,
                 "status": job["status"],
                 "note": "生图任务已在后台启动，右侧执行台与对话卡片已同步实时渲染状态。",
@@ -2379,7 +2406,10 @@ class AgentManager:
                 if isinstance(r_piece, str) and r_piece:
                     if think_start is None:
                         think_start = time.time()
-                    step_reasoning += r_piece
+                    if step_reasoning.rstrip().endswith("**") and r_piece.lstrip().startswith("**"):
+                        step_reasoning = step_reasoning.rstrip() + "\n\n" + r_piece.lstrip()
+                    else:
+                        step_reasoning += r_piece
 
                 c_piece = delta.get("content")
                 if isinstance(c_piece, str) and c_piece:
@@ -2739,6 +2769,12 @@ class AgentManager:
                         "content": json.dumps(t_out, ensure_ascii=False),
                     })
                 anth_messages.append({"role": "user", "content": tool_results})
+                if (
+                    all(str(tu.get("name") or "") in {"generate_image", "generate_video"} for tu in tool_uses)
+                    and created_jobs
+                    and not any(t.get("status") in {"error", "rejected"} for t in tool_traces[-len(tool_uses):])
+                ):
+                    break
         else:
             oai_messages: list[dict[str, Any]] = [{"role": "system", "content": STUDIO_AGENT_SYSTEM_PROMPT}]
             for idx, m in enumerate(valid_history):
@@ -2799,6 +2835,12 @@ class AgentManager:
                         "tool_call_id": call_id,
                         "content": json.dumps(t_out, ensure_ascii=False),
                     })
+                if (
+                    all(str((tc.get("function") or {}).get("name") or "") in {"generate_image", "generate_video"} for tc in tool_calls)
+                    and created_jobs
+                    and not any(t.get("status") in {"error", "rejected"} for t in tool_traces[-len(tool_calls):])
+                ):
+                    break
 
         any_rejected = any(t.get("status") == "rejected" for t in tool_traces)
         default_fallback = (

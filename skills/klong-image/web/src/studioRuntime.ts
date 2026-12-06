@@ -18,6 +18,7 @@ import {
   IMAGE_RATIOS,
   IMAGE_RESOLUTIONS,
   constrainImageSizeValue,
+  imageSizeFor,
   imageSizePreset,
   type ImageRatio,
   type ImageResolution,
@@ -709,6 +710,10 @@ function imageMimeFromBytes(bytes: Uint8Array, fallback = '') {
   if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg'
   if (bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' && String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP') return 'image/webp'
   if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(String.fromCharCode(...bytes.slice(0, 6)))) return 'image/gif'
+  if (bytes.length >= 5) {
+    const head = decoder.decode(bytes.slice(0, Math.min(bytes.length, 256))).trimStart().toLowerCase()
+    if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml'
+  }
   return fallback.startsWith('image/') ? fallback : 'image/png'
 }
 
@@ -1454,19 +1459,50 @@ class BrowserRuntime implements StudioRuntime {
   private async failInterruptedJobs() {
     const jobs = await this.db.getAll('jobs') as Array<Record<string, any>>
     const interrupted = jobs.filter((job) => ['queued', 'running'].includes(job.status))
-    if (!interrupted.length) return
-    const transaction = this.db.transaction('jobs', 'readwrite')
-    for (const job of interrupted) {
-      const completedAt = nowIso()
-      transaction.store.put({
-        ...job,
-        status: 'failed',
-        updated_at: completedAt,
-        completed_at: completedAt,
-        error: '页面在任务完成前关闭，浏览器无法继续后台生成。',
-      })
+    if (interrupted.length) {
+      const transaction = this.db.transaction('jobs', 'readwrite')
+      for (const job of interrupted) {
+        const completedAt = nowIso()
+        transaction.store.put({
+          ...job,
+          status: 'failed',
+          updated_at: completedAt,
+          completed_at: completedAt,
+          error: '页面在任务完成前关闭，浏览器无法继续后台生成。',
+        })
+      }
+      await transaction.done
     }
-    await transaction.done
+
+    const sessions = await this.db.getAll('agent_sessions') as Array<Record<string, any>>
+    const staleSessions = sessions.filter((s) => (
+      ['running', 'awaiting_approval'].includes(String(s.status || ''))
+      || (Array.isArray(s.messages) && s.messages.some((m: any) => m?.status === 'streaming'))
+    ))
+    if (staleSessions.length) {
+      const sessTx = this.db.transaction('agent_sessions', 'readwrite')
+      for (const s of staleSessions) {
+        s.status = 'idle'
+        s.updated_at = nowIso()
+        for (const m of Array.isArray(s.messages) ? s.messages : []) {
+          if (m?.status === 'streaming') {
+            m.status = 'done'
+            m.thinking_done = true
+            if (!m.content && !(m.jobs?.length)) {
+              m.content = '上次对话因页面刷新已中断，可重新发送或继续提问。'
+            }
+          }
+          for (const tc of Array.isArray(m?.tool_calls) ? m.tool_calls : []) {
+            if (tc?.status === 'running' || tc?.status === 'awaiting_approval') {
+              tc.status = 'error'
+              tc.output = tc.output || { error: '页面刷新中断了本次工具调用' }
+            }
+          }
+        }
+        sessTx.store.put(s)
+      }
+      await sessTx.done
+    }
   }
 
   private async hydrateJob(job: Record<string, any>) {
@@ -1542,7 +1578,7 @@ class BrowserRuntime implements StudioRuntime {
     return { id: jobId, deleted: true, images_preserved: true }
   }
 
-  private async createJob(payload: Record<string, any>) {
+  private async createJob(payload: Record<string, any>): Promise<Record<string, any>> {
     const requestedKind = String(payload.media_type || '').toLowerCase()
     const model = String(payload.model || (requestedKind === 'video' ? 'seedance2.5' : DEFAULT_MODEL)).trim()
     const isVideo = requestedKind === 'video' || classifyModelKind(model) === 'video'
@@ -2198,15 +2234,121 @@ class BrowserRuntime implements StudioRuntime {
     return session
   }
 
+  private resolveBrowserImageJobArgs(rawArgs: Record<string, any>, preferredImg: string, preferredConn = '') {
+    const ratioRaw = String(rawArgs.aspect_ratio || '1:1').trim()
+    const validRatio = IMAGE_RATIOS.includes(ratioRaw as ImageRatio) && ratioRaw !== 'auto' ? (ratioRaw as ImageRatio) : '1:1'
+    const resRaw = String(rawArgs.resolution || '1K').trim().toUpperCase()
+    const validRes = (['1K', '2K', '4K'].includes(resRaw) ? resRaw : '1K') as ImageResolution
+    const preset = imageSizeFor(validRatio, validRes)
+    const outFmtRaw = String(rawArgs.output_format || 'auto').trim().toLowerCase()
+    const outFmt = ['auto', 'png', 'jpeg', 'webp', 'gif', 'svg'].includes(outFmtRaw) ? outFmtRaw : 'auto'
+    let targetModel = String(rawArgs.model || preferredImg || 'gpt-image-2.6').trim()
+    if ((outFmt === 'gif' || outFmt === 'svg') && !targetModel.toLowerCase().startsWith('gpt-image-2.6')) {
+      targetModel = 'gpt-image-2.6'
+    }
+    const count = Math.max(1, Math.min(8, Math.round(Number(rawArgs.count) || 1)))
+    const connId = String(rawArgs.connection_id || (targetModel === preferredImg ? preferredConn : '') || '').trim()
+    return {
+      media_type: 'image',
+      ...(connId ? { connection_id: connId } : {}),
+      model: targetModel,
+      prompt: String(rawArgs.prompt || '').trim(),
+      size: preset.value === 'auto' ? '1024x1024' : preset.value,
+      aspect_ratio: validRatio,
+      image_size: validRes,
+      output_format: outFmt,
+      ...(outFmt === 'gif' ? {
+        gif_only: true,
+        ...(Number(rawArgs.frame_count) > 0 ? { frame_count: Math.max(2, Math.min(64, Math.round(Number(rawArgs.frame_count)))) } : {}),
+        ...(Number(rawArgs.frame_duration_ms) > 0 ? { frame_duration_ms: Math.max(20, Math.min(2000, Math.round(Number(rawArgs.frame_duration_ms)))) } : {}),
+      } : {}),
+      count,
+      concurrency: targetModel.toLowerCase().startsWith('gpt-image-') ? 1 : Math.min(2, count),
+    }
+  }
+
   private async approveAgentSession(sessionId: string, payload: Record<string, any>) {
     const callId = String(payload.call_id || '')
     const hit = callId ? this.pendingApprovals.get(callId) : [...this.pendingApprovals.values()].find((v) => v.sessionId === sessionId)
     if (hit) {
+      const preSession = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      if (preSession) {
+        preSession.status = 'running'
+        preSession.updated_at = nowIso()
+        await this.db.put('agent_sessions', preSession)
+      }
       hit.resolve(payload)
+      await new Promise((r) => window.setTimeout(r, 30))
+      const latest = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      if (!latest) throw new Error('对话不存在')
+      return latest
     }
+
+    // Offline fallback when pending approval promise is no longer in memory
     const session = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
     if (!session) throw new Error('对话不存在')
-    session.status = 'running'
+    const decision = String(payload.decision || 'approve').toLowerCase()
+    const overrides = plainRecord(payload.arguments) ? payload.arguments : {}
+    let handled = false
+    for (const m of [...(session.messages || [])].reverse()) {
+      if (m?.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue
+      for (const tc of m.tool_calls) {
+        if (tc?.status === 'awaiting_approval' && (!callId || tc.id === callId)) {
+          const mergedArgs = { ...(tc.arguments || {}), ...overrides }
+          tc.arguments = mergedArgs
+          if (decision === 'reject') {
+            tc.status = 'rejected'
+            tc.output = { rejected: true, note: '已取消本次工具调用' }
+            m.content = m.content || '已取消本次工具调用，如需调整模型或方案请随时告诉我。'
+          } else {
+            try {
+              const jobsArr = Array.isArray(m.jobs) ? [...m.jobs] : []
+              if (tc.name === 'generate_video') {
+                const job = await this.createJob({
+                  media_type: 'video',
+                  ...(mergedArgs.connection_id ? { connection_id: mergedArgs.connection_id } : {}),
+                  model: mergedArgs.model || 'seedance2.5',
+                  prompt: mergedArgs.prompt,
+                  seconds: Number(mergedArgs.seconds) || 5,
+                  resolution: mergedArgs.resolution || '720p',
+                  aspect_ratio: mergedArgs.aspect_ratio || '16:9',
+                })
+                jobsArr.push({ id: job.id, media_type: 'video', model: job.model, connection_name: job.connection_name, prompt: mergedArgs.prompt, aspect_ratio: job.aspect_ratio, resolution: job.resolution, seconds: job.seconds })
+                m.jobs = jobsArr
+                tc.status = 'done'
+                tc.output = { ok: true, job_id: job.id, model: job.model, connection_name: job.connection_name, status: job.status }
+              } else {
+                const jobSpec = this.resolveBrowserImageJobArgs(mergedArgs, String(mergedArgs.model || 'gpt-image-2.6'))
+                const job = await this.createJob(jobSpec)
+                jobsArr.push({
+                  id: job.id,
+                  media_type: 'image',
+                  model: job.model,
+                  connection_name: job.connection_name,
+                  prompt: jobSpec.prompt,
+                  aspect_ratio: jobSpec.aspect_ratio,
+                  resolution: jobSpec.image_size,
+                  output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
+                  count: jobSpec.count,
+                })
+                m.jobs = jobsArr
+                tc.status = 'done'
+                tc.output = { ok: true, job_id: job.id, model: job.model, connection_name: job.connection_name, output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '', status: job.status }
+              }
+            } catch (e: any) {
+              tc.status = 'error'
+              tc.output = { error: String(e?.message || e) }
+            }
+          }
+          m.status = 'done'
+          m.thinking_done = true
+          handled = true
+          break
+        }
+      }
+      if (handled) break
+    }
+    session.status = 'idle'
     session.updated_at = nowIso()
     await this.db.put('agent_sessions', session)
     return session
@@ -2382,10 +2524,19 @@ class BrowserRuntime implements StudioRuntime {
           type: 'function',
           function: {
             name: 'generate_image',
-            description: '提交生图任务',
+            description: '在工作台中提交图片生成任务（异步立即返回任务卡片）。gpt-image-2.6 原生支持 output_format="svg" 矢量图与 output_format="gif" 动图；若用户同时需要 SVG 和 GIF，请分别调用两次 generate_image。',
             parameters: {
               type: 'object',
-              properties: { prompt: { type: 'string' }, model: { type: 'string' }, aspect_ratio: { type: 'string' }, count: { type: 'integer' } },
+              properties: {
+                prompt: { type: 'string', description: '详细的画面描述提示词' },
+                model: { type: 'string', description: '可选图像模型，如 gpt-image-2.6、gpt-image-2、seedream-5.5、grok-imagine-image-2.0、nano-banana-pro' },
+                aspect_ratio: { type: 'string', description: '画面比例，如 1:1、16:9、9:16、4:3、3:4、3:2、2:3、21:9' },
+                resolution: { type: 'string', enum: ['1K', '2K', '4K'], description: '清晰度档位，默认 1K' },
+                output_format: { type: 'string', enum: ['auto', 'png', 'jpeg', 'webp', 'gif', 'svg'], description: '输出格式；gif 与 svg 仅限 gpt-image-2.6 系列' },
+                frame_count: { type: 'integer', description: '可选：GIF 帧数（2-64，仅 output_format=gif 生效）' },
+                frame_duration_ms: { type: 'integer', description: '可选：GIF 单帧间隔毫秒（20-2000，仅 output_format=gif 生效）' },
+                count: { type: 'integer', description: '生成张数 (1-8)，默认 1' },
+              },
               required: ['prompt'],
             },
           },
@@ -2428,7 +2579,13 @@ class BrowserRuntime implements StudioRuntime {
         }
       }
       const messages: Array<Record<string, any>> = [
-        { role: 'system', content: '你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作助手，可自然解答问题，并在用户需要时调用 generate_image 出图、调用 generate_video 出视频。回复简洁清晰。' },
+        {
+          role: 'system',
+          content: (
+            '你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作助手，可自然解答问题、读取网页、检索提示词库，并在用户需要时调用 generate_image 出图、调用 generate_video 出视频。\n'
+            + '重要规则：gpt-image-2.6 原生支持 output_format="svg"（矢量图）与 output_format="gif"（多帧循环动图）。若用户同时要求生成 SVG 和 GIF 两种格式，请分别发起两次独立的 generate_image 工具调用（一次 output_format="svg"，一次 output_format="gif"），不要合并成单次调用。普通问答请用清晰简洁的 Markdown 排版。'
+          ),
+        },
         ...historyMsgs,
       ]
       const createdJobs: Array<Record<string, any>> = []
@@ -2437,17 +2594,50 @@ class BrowserRuntime implements StudioRuntime {
       let accumulatedThinking = ''
 
       const effort = String(extra.reasoningEffort || 'auto').toLowerCase()
-      for (let step = 0; step < 3; step += 1) {
+      for (let step = 0; step < 4; step += 1) {
         const reqBody: Record<string, any> = { model, messages, tools, stream: true }
-        if (effort && effort !== 'auto') reqBody.reasoning_effort = effort
-        const res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
-          body: JSON.stringify(reqBody),
-          credentials: 'omit',
-          signal: controller.signal,
-        })
-        if (!res.ok) throw await responseError(res)
+        if (effort && effort !== 'auto') {
+          reqBody.reasoning_effort = ['xhigh', 'max', 'ultra'].includes(effort) ? 'xhigh' : effort
+        }
+        const stepTimeoutCtrl = new AbortController()
+        const onOuterAbort = () => stepTimeoutCtrl.abort()
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true })
+        const stepTimer = window.setTimeout(() => stepTimeoutCtrl.abort(), 110_000)
+        let res: Response
+        try {
+          res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+            body: JSON.stringify(reqBody),
+            credentials: 'omit',
+            signal: stepTimeoutCtrl.signal,
+          })
+          if (!res.ok && reqBody.reasoning_effort && [400, 422].includes(res.status)) {
+            delete reqBody.reasoning_effort
+            res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+              body: JSON.stringify(reqBody),
+              credentials: 'omit',
+              signal: stepTimeoutCtrl.signal,
+            })
+          }
+          if (!res.ok) {
+            if (step >= 1 && (createdJobs.length || traces.length)) {
+              window.clearTimeout(stepTimer)
+              controller.signal.removeEventListener('abort', onOuterAbort)
+              break
+            }
+            throw await responseError(res)
+          }
+        } catch (stepErr: any) {
+          window.clearTimeout(stepTimer)
+          controller.signal.removeEventListener('abort', onOuterAbort)
+          if (step >= 1 && !controller.signal.aborted && (createdJobs.length || traces.length)) {
+            break
+          }
+          throw stepErr
+        }
 
         const ctype = (res.headers.get('Content-Type') || '').toLowerCase()
         let stepRaw = ''
@@ -2476,7 +2666,11 @@ class BrowserRuntime implements StudioRuntime {
                 const rPiece = delta.reasoning_content || delta.reasoning || delta.thinking || ''
                 if (typeof rPiece === 'string' && rPiece) {
                   if (!thinkStart) thinkStart = performance.now()
-                  stepReasoning += rPiece
+                  if (stepReasoning.trimEnd().endsWith('**') && rPiece.trimStart().startsWith('**')) {
+                    stepReasoning = `${stepReasoning.trimEnd()}\n\n${rPiece.trimStart()}`
+                  } else {
+                    stepReasoning += rPiece
+                  }
                 }
                 if (typeof delta.content === 'string' && delta.content) stepRaw += delta.content
                 if (Array.isArray(delta.tool_calls)) {
@@ -2511,6 +2705,8 @@ class BrowserRuntime implements StudioRuntime {
             msg.tool_calls.forEach((tc: any, i: number) => toolAccum.set(i, tc))
           }
         }
+        window.clearTimeout(stepTimer)
+        controller.signal.removeEventListener('abort', onOuterAbort)
 
         if (stepReasoning) accumulatedThinking = [accumulatedThinking, stepReasoning].filter(Boolean).join('\n\n')
         if (stepRaw.trim()) accumulatedText = [accumulatedText, stepRaw.trim()].filter(Boolean).join('\n\n')
@@ -2526,7 +2722,17 @@ class BrowserRuntime implements StudioRuntime {
           const fnName = String(call?.function?.name || '')
           const callId = String(call?.id || `call_${randomId().slice(0, 8)}`)
           let args = (() => { try { return JSON.parse(call?.function?.arguments || '{}') } catch { return {} } })()
-          if (fnName === 'generate_image' && !args.model) args.model = preferredImg
+          if (fnName === 'generate_image') {
+            args.aspect_ratio = String(args.aspect_ratio || '1:1')
+            args.resolution = ['1K', '2K', '4K'].includes(String(args.resolution || '').toUpperCase()) ? String(args.resolution).toUpperCase() : '1K'
+            args.count = Math.max(1, Math.min(8, Math.round(Number(args.count) || 1)))
+            const fmt = String(args.output_format || '').toLowerCase()
+            if (['gif', 'svg'].includes(fmt)) {
+              args.model = 'gpt-image-2.6'
+            } else if (!args.model) {
+              args.model = preferredImg
+            }
+          }
           if (fnName === 'generate_video' && !args.model) args.model = preferredVid
           const traceEntry: Record<string, any> = { id: callId, name: fnName, arguments: args, status: autoApprove ? 'running' : 'awaiting_approval', output: null }
           traces.push(traceEntry)
@@ -2536,7 +2742,10 @@ class BrowserRuntime implements StudioRuntime {
             if (waitingSess) {
               waitingSess.status = 'awaiting_approval'
               const tMsg = (waitingSess.messages || []).find((m: any) => m.id === assistantId)
-              if (tMsg) tMsg.tool_calls = [...traces]
+              if (tMsg) {
+                tMsg.thinking_done = true
+                tMsg.tool_calls = [...traces]
+              }
               await this.db.put('agent_sessions', waitingSess)
             }
             const decisionPayload = await new Promise<any>((resolve) => {
@@ -2549,6 +2758,12 @@ class BrowserRuntime implements StudioRuntime {
               args = { ...args, ...decisionPayload.arguments }
               traceEntry.arguments = args
             }
+            const resumedSess = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+            if (resumedSess && resumedSess.status !== 'running') {
+              resumedSess.status = 'running'
+              resumedSess.updated_at = nowIso()
+              await this.db.put('agent_sessions', resumedSess)
+            }
             if (decisionPayload?.decision === 'reject') {
               traceEntry.status = 'rejected'
               const rejOut = { rejected: true, note: '用户取消了本次工具调用' }
@@ -2560,7 +2775,7 @@ class BrowserRuntime implements StudioRuntime {
           }
 
           traceEntry.status = 'running'
-          await updateLive({ tool_calls: [...traces] })
+          await updateLive({ thinking_done: true, tool_calls: [...traces] })
           let out: Record<string, any> = { error: 'unknown tool' }
           if (fnName === 'fetch_webpage' && args.url) {
             try {
@@ -2571,41 +2786,86 @@ class BrowserRuntime implements StudioRuntime {
               out = { error: String(e?.message || e) }
             }
           } else if (fnName === 'search_prompt_library') {
-            const lib = await this.loadPromptLibrary()
-            const kw = String(args.keyword || '').trim().toLowerCase()
-            const matched = (lib.items || [])
-              .filter((it) => !kw || `${it.title} ${it.prompt} ${it.category || ''}`.toLowerCase().includes(kw))
-              .slice(0, Math.max(1, Math.min(6, Number(args.limit) || 5)))
-              .map((it) => ({ id: it.id, title: it.title, category: it.category || '', prompt: String(it.prompt || '').slice(0, 1500) }))
-            out = { ok: true, keyword: kw, count: matched.length, prompts: matched }
+            try {
+              const lib = await this.loadPromptLibrary()
+              const kw = String(args.keyword || '').trim().toLowerCase()
+              const matched = (lib.items || [])
+                .filter((it) => !kw || `${it.title} ${it.prompt} ${it.category || ''}`.toLowerCase().includes(kw))
+                .slice(0, Math.max(1, Math.min(6, Number(args.limit) || 5)))
+                .map((it) => ({ id: it.id, title: it.title, category: it.category || '', prompt: String(it.prompt || '').slice(0, 1500) }))
+              out = { ok: true, keyword: kw, count: matched.length, prompts: matched }
+            } catch (e: any) {
+              out = { error: String(e?.message || e) }
+            }
           } else if (fnName === 'generate_image' && args.prompt) {
-            const job = await this.createJob({
-              media_type: 'image',
-              ...(extra.preferredImageConn ? { connection_id: extra.preferredImageConn } : {}),
-              model: args.model || preferredImg,
-              prompt: args.prompt,
-              count: args.count || 1,
-              concurrency: 1,
-            })
-            createdJobs.push({ id: job.id, media_type: 'image', model: job.model, prompt: args.prompt })
-            out = { ok: true, job_id: job.id, model: job.model, status: job.status }
+            try {
+              const jobSpec = this.resolveBrowserImageJobArgs(args, preferredImg, extra.preferredImageConn || '')
+              const job = await this.createJob(jobSpec)
+              createdJobs.push({
+                id: job.id,
+                media_type: 'image',
+                model: job.model,
+                connection_id: job.connection_id,
+                connection_name: job.connection_name,
+                prompt: jobSpec.prompt,
+                aspect_ratio: jobSpec.aspect_ratio,
+                resolution: jobSpec.image_size,
+                output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
+                size: jobSpec.size,
+                count: jobSpec.count,
+              })
+              out = {
+                ok: true,
+                job_id: job.id,
+                model: job.model,
+                connection_name: job.connection_name,
+                aspect_ratio: jobSpec.aspect_ratio,
+                resolution: jobSpec.image_size,
+                output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
+                count: jobSpec.count,
+                status: job.status,
+              }
+            } catch (e: any) {
+              out = { error: String(e?.message || e) }
+            }
           } else if (fnName === 'generate_video' && args.prompt) {
-            const job = await this.createJob({
-              media_type: 'video',
-              ...(extra.preferredVideoConn ? { connection_id: extra.preferredVideoConn } : {}),
-              model: args.model || preferredVid,
-              prompt: args.prompt,
-              seconds: args.seconds || 5,
-              resolution: args.resolution || '720p',
-              aspect_ratio: args.aspect_ratio || '16:9',
-            })
-            createdJobs.push({ id: job.id, media_type: 'video', model: job.model, prompt: args.prompt })
-            out = { ok: true, job_id: job.id, model: job.model, status: job.status }
+            try {
+              const job = await this.createJob({
+                media_type: 'video',
+                ...(args.connection_id ? { connection_id: args.connection_id } : (extra.preferredVideoConn ? { connection_id: extra.preferredVideoConn } : {})),
+                model: args.model || preferredVid,
+                prompt: args.prompt,
+                seconds: Number(args.seconds) || 5,
+                resolution: args.resolution || '720p',
+                aspect_ratio: args.aspect_ratio || '16:9',
+              })
+              createdJobs.push({
+                id: job.id,
+                media_type: 'video',
+                model: job.model,
+                connection_id: job.connection_id,
+                connection_name: job.connection_name,
+                prompt: args.prompt,
+                aspect_ratio: job.aspect_ratio,
+                resolution: job.resolution,
+                seconds: job.seconds,
+              })
+              out = { ok: true, job_id: job.id, model: job.model, connection_name: job.connection_name, status: job.status }
+            } catch (e: any) {
+              out = { error: String(e?.message || e) }
+            }
           }
           traceEntry.status = out.error ? 'error' : 'done'
           traceEntry.output = out
           await updateLive({ tool_calls: [...traces], jobs: [...createdJobs] })
           messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify(out) })
+        }
+
+        const stepTraces = traces.slice(-calls.length)
+        const onlyMediaTools = calls.every((c) => ['generate_image', 'generate_video'].includes(String(c?.function?.name || '')))
+        const anyStepErrOrReject = stepTraces.some((t) => t.status === 'error' || t.status === 'rejected')
+        if (onlyMediaTools && createdJobs.length > 0 && !anyStepErrOrReject) {
+          break
         }
       }
 
@@ -2633,11 +2893,20 @@ class BrowserRuntime implements StudioRuntime {
       updated.updated_at = nowIso()
       const target = (updated.messages || []).find((m: any) => m.id === assistantId)
       if (target) {
+        const errText = String(error?.message || error)
+        if (Array.isArray(target.tool_calls)) {
+          for (const tc of target.tool_calls) {
+            if (tc?.status === 'running' || tc?.status === 'awaiting_approval') {
+              tc.status = 'error'
+              tc.output = tc.output || { error: errText }
+            }
+          }
+        }
         Object.assign(target, {
           status: 'error',
-          is_error: true,
+          is_error: !target.content,
           thinking_done: true,
-          content: target.content || `请求失败：${error?.message || error}`,
+          content: target.content ? `${target.content}\n\n> 请求中断：${errText}` : `请求失败：${errText}`,
         })
       }
       await this.db.put('agent_sessions', updated)

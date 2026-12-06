@@ -245,7 +245,7 @@
                         <div
                           v-if="msg.thinking || msg.has_reasoning || msg.reasoning_tokens > 0 || (msg.status === 'streaming' && !msg.content && !(msg.tool_calls?.length))"
                           class="ka-think-box"
-                          :class="{ expanded: isThinkExpanded(msg) }"
+                          :class="{ expanded: isThinkExpanded(msg), 'is-live': msg.status === 'streaming' && !msg.thinking_done }"
                         >
                           <button
                             type="button"
@@ -259,13 +259,16 @@
                               width="13"
                               height="13"
                             />
-                            <span>
+                            <span class="ka-think-toggle-label">
                               {{
                                 msg.status === 'streaming' && !msg.thinking_done
-                                  ? `正在深度思考${msg.thinking_seconds ? ` (${msg.thinking_seconds}s)` : '…'}`
-                                  : `已深度思考${msg.thinking_seconds ? ` (${msg.thinking_seconds}s)` : ''}`
+                                  ? (extractActiveThinkingHeadline(msg.thinking)
+                                      ? `正在思考：${extractActiveThinkingHeadline(msg.thinking)}`
+                                      : '正在深度思考…')
+                                  : '已深度思考'
                               }}
                             </span>
+                            <span v-if="msg.thinking_seconds" class="ka-think-sec">{{ msg.thinking_seconds }}s</span>
                             <Icon
                               v-if="msg.thinking"
                               icon="lucide:chevron-right"
@@ -275,7 +278,11 @@
                             />
                           </button>
 
-                          <div v-if="msg.thinking && isThinkExpanded(msg)" class="ka-think-content">{{ msg.thinking }}</div>
+                          <div
+                            v-if="msg.thinking && isThinkExpanded(msg)"
+                            class="ka-think-content ka-md-prose"
+                            v-html="renderThinkingHtml(msg.thinking, msg.status === 'streaming' && !msg.thinking_done)"
+                          ></div>
                         </div>
 
                         <!-- Live Tool Call Traces (Click to Focus in Right Execution Panel) -->
@@ -339,6 +346,9 @@
                               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                                 <span v-if="agentJobsById[jref.id].connection_name" class="ka-pill">{{ agentJobsById[jref.id].connection_name }}</span>
                                 <span class="ka-pill">{{ agentJobsById[jref.id].model }}</span>
+                                <span v-if="jref.output_format || (agentJobsById[jref.id].output_format && agentJobsById[jref.id].output_format !== 'auto')" class="ka-pill">
+                                  {{ String(jref.output_format || agentJobsById[jref.id].output_format).toUpperCase() }}
+                                </span>
                                 <span class="ka-pill">
                                   {{ agentJobsById[jref.id].media_type === 'video'
                                     ? `${agentJobsById[jref.id].resolution || '720p'} / ${agentJobsById[jref.id].aspect_ratio || '16:9'}`
@@ -357,7 +367,7 @@
                             </div>
 
                             <div
-                              v-if="['queued', 'running'].includes(agentJobsById[jref.id].status)"
+                              v-if="agentJobsById[jref.id].media_type === 'video' && ['queued', 'running'].includes(agentJobsById[jref.id].status)"
                               class="ka-plan-loading"
                             >
                               <div style="display: inline-flex; align-items: center; gap: 8px">
@@ -384,7 +394,10 @@
                               v-else-if="agentJobsById[jref.id].status === 'failed' && !(agentJobsById[jref.id].result?.images?.length)"
                               class="ka-plan-error"
                             >
-                              <span style="flex: 1; min-width: 0; word-break: break-word">{{ agentJobsById[jref.id].error || '生成任务未完成' }}</span>
+                              <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px">
+                                <strong style="font-size: 12.5px; color: var(--st-text)">{{ parseFriendlyJobError(agentJobsById[jref.id].error).title }}</strong>
+                                <span style="font-size: 12px; color: var(--st-text-2); word-break: break-word">{{ parseFriendlyJobError(agentJobsById[jref.id].error).summary }}</span>
+                              </div>
                               <div style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap">
                                 <button
                                   v-if="agentJobsById[jref.id].remote_task_id"
@@ -418,17 +431,42 @@
                             </div>
 
                             <div
-                              v-else-if="agentJobsById[jref.id].result?.images?.length"
+                              v-else-if="(agentJobsById[jref.id].result?.images?.length) || ['queued', 'running'].includes(agentJobsById[jref.id].status)"
                               class="ka-plan-grid"
-                              :class="{ single: agentJobsById[jref.id].result.images.length === 1 }"
+                              :class="{ single: Math.max(agentJobsById[jref.id].result?.images?.length || 0, Number(agentJobsById[jref.id].count) || 1) === 1 }"
                             >
                               <div
-                                v-for="img in agentJobsById[jref.id].result.images"
-                                :key="img.index"
+                                v-for="img in (agentJobsById[jref.id].result?.images || [])"
+                                :key="img.id || img.index"
                                 class="ka-plan-shot"
+                                style="position: relative; overflow: hidden"
                                 @click="openGeneratedImage(img)"
                               >
-                                <img :src="img.url" alt="" />
+                                <div v-if="!isImgLoaded(img.url)" class="ka-img-shimmer" aria-hidden="true"></div>
+                                <img
+                                  :src="img.url"
+                                  alt=""
+                                  class="ka-progressive-img"
+                                  :class="{ 'is-loaded': isImgLoaded(img.url) }"
+                                  @load="markImgLoaded(img.url)"
+                                  @error="markImgLoaded(img.url)"
+                                />
+                              </div>
+                              <div
+                                v-for="rem in (['queued', 'running'].includes(agentJobsById[jref.id].status) ? Math.max(0, (Number(agentJobsById[jref.id].count) || 1) - (agentJobsById[jref.id].result?.images?.length || 0)) : 0)"
+                                :key="`ag-skel-${rem}`"
+                                class="ka-batch-skeleton-card"
+                                style="aspect-ratio: 1 / 1; min-height: 180px"
+                              >
+                                <div class="ka-img-shimmer" aria-hidden="true"></div>
+                                <div class="ka-skeleton-center">
+                                  <div class="ka-skeleton-ring">
+                                    <Icon icon="lucide:loader-circle" class="spin" width="16" height="16" />
+                                  </div>
+                                  <strong class="ka-skeleton-title">
+                                    正在渲染 {{ (jref.output_format || '').toUpperCase() || agentJobsById[jref.id].model }}
+                                  </strong>
+                                </div>
                               </div>
                             </div>
 
@@ -2010,7 +2048,7 @@ import {
   type ImageResolution,
 } from './imageSizes'
 import { createStudioRuntime, deriveSmartJobTitle, type RuntimeMode, type StudioRuntime } from './studioRuntime'
-import { renderMarkdownHtml, renderPromptPreviewHtml } from './markdown'
+import { extractActiveThinkingHeadline, renderMarkdownHtml, renderPromptPreviewHtml, renderThinkingHtml } from './markdown'
 import { compareVersions, fetchLatestStudioVersion } from './updateChecker'
 
 type ToastTone = 'success' | 'info' | 'warning' | 'error'
@@ -3698,8 +3736,10 @@ function formatToolCallSummary(tc: Record<string, any>) {
   if (st === 'rejected') return `已取消${label}调用`
   if (st === 'running') return `正在调用${label}…`
   if (st === 'error') return `${label}异常：${tc?.output?.error || '调用未成功'}`
+  const fmt = String(args?.output_format || tc?.output?.output_format || '').toUpperCase()
   const targetModel = tc?.output?.model || args?.model || ''
-  return targetModel ? `已调用${label} (${targetModel})` : `已调用${label}`
+  const suffix = [targetModel, fmt && fmt !== 'AUTO' ? fmt : ''].filter(Boolean).join(' / ')
+  return suffix ? `已调用${label} (${suffix})` : `已调用${label}`
 }
 
 async function onProseClick(event: MouseEvent) {
@@ -4761,7 +4801,10 @@ async function pollAgentSession(sessionId: string) {
     }
     for (const msg of sess.messages || []) {
       for (const jref of msg.jobs || []) {
-        if (jref.id && !agentJobsById[jref.id]) void refreshAgentJobCard(jref.id)
+        if (jref.id) {
+          if (!agentJobsById[jref.id]) void refreshAgentJobCard(jref.id)
+          else if (['queued', 'running'].includes(agentJobsById[jref.id].status)) startPollingJob(jref.id)
+        }
       }
     }
     if (sess.status === 'running') {

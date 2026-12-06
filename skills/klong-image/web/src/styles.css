@@ -1367,12 +1367,13 @@ a {
 .ka-think-box {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   align-items: flex-start;
+  max-width: 100%;
 }
 
 .ka-think-toggle {
-  height: 28px;
+  height: 29px;
   padding: 0 11px;
   border-radius: 999px;
   background: var(--st-capsule-track);
@@ -1383,15 +1384,34 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: min(460px, 100%);
   transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
-.ka-think-toggle:hover {
-  color: var(--st-text-2);
+.ka-think-box.is-live .ka-think-toggle {
   border-color: var(--st-border-strong);
+  color: var(--st-text-2);
+}
+.ka-think-toggle:hover {
+  color: var(--st-text);
+  border-color: var(--st-border-strong);
+}
+
+.ka-think-toggle-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ka-think-sec {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--st-text-3);
+  flex-shrink: 0;
 }
 
 .ka-think-chevron {
   transition: transform 0.2s var(--st-ease-out);
+  flex-shrink: 0;
 }
 .ka-think-box.expanded .ka-think-chevron {
   transform: rotate(90deg);
@@ -1401,12 +1421,42 @@ a {
   width: 100%;
   padding: 8px 14px;
   margin-left: 4px;
+  border-radius: 0 12px 12px 0;
   border-left: 2px solid var(--st-border-strong);
-  color: var(--st-text-3);
+  background: color-mix(in srgb, var(--st-inset) 55%, transparent);
+  color: var(--st-text-2);
   font-size: 12.5px;
-  line-height: 1.65;
-  white-space: pre-wrap;
+  line-height: 1.62;
+  white-space: normal;
   word-break: break-word;
+}
+.ka-think-content p {
+  margin: 0.35em 0;
+}
+.ka-think-content p:first-child,
+.ka-think-content ul:first-child,
+.ka-think-content ol:first-child {
+  margin-top: 0;
+}
+.ka-think-content p:last-child,
+.ka-think-content ul:last-child,
+.ka-think-content ol:last-child {
+  margin-bottom: 0;
+}
+.ka-think-content ul,
+.ka-think-content ol {
+  margin: 0.25em 0;
+  padding-left: 1.25em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ka-think-content li {
+  color: var(--st-text-2);
+}
+.ka-think-content strong {
+  color: var(--st-text);
+  font-weight: 600;
 }
 
 /* Tool Execution Pills */
