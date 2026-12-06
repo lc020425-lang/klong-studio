@@ -41,10 +41,14 @@
                 :class="{ active: !editingConnectionId }"
                 @click="$emit('new-connection')"
               >
-                + 新增密钥
+                + 自定义供应商
               </button>
             </div>
 
+            <p v-if="editingConnection?.key_source === 'platform'">
+              {{ editingConnection.key_configured ? '平台供应商已就绪，可直接生成。' : '平台供应商尚待管理员配置。' }}
+            </p>
+            <template v-else>
             <div class="ka-field">
               <div class="ka-label">
                 <span>接口地址</span>
@@ -88,6 +92,7 @@
               />
             </div>
 
+            </template>
             <label
               v-if="!editingConnection?.readonly && isCustomGateway"
               style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--st-text-2); cursor: pointer"
@@ -126,7 +131,7 @@
                   删除
                 </button>
                 <button
-                  v-if="editingConnection && editingConnection.key_configured"
+                  v-if="editingConnection && editingConnection.key_configured && editingConnection.key_source !== 'platform'"
                   type="button"
                   class="ka-btn"
                   :disabled="testingConnection || savingConnection"

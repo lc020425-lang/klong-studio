@@ -17,7 +17,7 @@
           <span class="ka-dino-badge">
             <img src="/logo.png" alt="小恐龙" />
           </span>
-          <span class="ka-brand-title">小恐龙工作台</span>
+          <span class="ka-brand-title">{{ account ? '图绘工作台' : '小恐龙工作台' }}</span>
           <span class="ka-mobile-nav-title">{{ mobileHeaderTitle }}</span>
         </button>
         <button
@@ -55,6 +55,7 @@
 
       <!-- Right Utilities -->
       <div class="ka-nav-right">
+        <button v-if="account" type="button" class="ka-btn sm" aria-label="账户设置" @click="$emit('open-account')">账户</button>
         <button
           v-if="activeView === 'agent' && inspectorEntries.length"
           type="button"
@@ -97,11 +98,11 @@
           type="button"
           class="ka-keyring-pill"
           :class="{ unconfigured: !hasAnyReadyKey }"
-          title="配置 API 密钥"
+          :title="account ? '供应商设置' : '配置 API 密钥'"
           @click="openSettings('connections')"
         >
           <span class="ka-status-dot"></span>
-          <span class="ka-keyring-text-desktop">{{ !hasAnyReadyKey ? '配置密钥' : (readyGroupCount > 1 ? `${readyGroupCount} 组密钥` : activeConnectionLabel) }}</span>
+          <span class="ka-keyring-text-desktop">{{ !hasAnyReadyKey ? (account ? '供应商待配置' : '配置密钥') : (readyGroupCount > 1 ? `${readyGroupCount} 组密钥` : activeConnectionLabel) }}</span>
           <span class="ka-keyring-text-mobile">{{ !hasAnyReadyKey ? '配密钥' : (readyGroupCount > 1 ? `${readyGroupCount} 组` : '已就绪') }}</span>
         </button>
       </div>
@@ -2021,6 +2022,8 @@ import packageInfo from '../package.json'
 import AgentInspector, { type InspectorEntry } from './components/AgentInspector.vue'
 import CustomSelect, { type SelectOption } from './components/CustomSelect.vue'
 import SegmentedTabs, { type TabOption } from './components/SegmentedTabs.vue'
+import { account, accountStorageKey, platformId } from './platform'
+defineEmits<{ (e: 'open-account'): void }>()
 import SettingsModal from './components/SettingsModal.vue'
 import StageHistoryPopover, { type HistoryRecordItem } from './components/StageHistoryPopover.vue'
 import {
@@ -2137,8 +2140,8 @@ const rawPkgCheckUrl = 'https://raw.githubusercontent.com/yukkcat/klong-studio/m
 const updateCacheKey = 'klong-prompt-studio-update-check-v1'
 const updateCacheMaxAge = 12 * 60 * 60 * 1000
 const themeStorageKey = 'klong-studio-theme-v2'
-const sidebarStorageKey = 'klong-studio-agent-sidebar-v1'
-const approvalStorageKey = 'klong-studio-agent-approval-v1'
+const sidebarStorageKey = accountStorageKey('klong-studio-agent-sidebar-v1')
+const approvalStorageKey = accountStorageKey('klong-studio-agent-approval-v1')
 
 const token = document.querySelector<HTMLMetaElement>('meta[name="klong-token"]')?.content || ''
 const runtimeMode = ref<RuntimeMode>('local')
@@ -2148,7 +2151,7 @@ let runtimePromise: Promise<StudioRuntime> | null = null
 const colorTheme = ref<ColorTheme>(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')
 document.documentElement.dataset.theme = colorTheme.value
 
-const activeView = ref<WorkspaceView>('agent')
+const activeView = ref<WorkspaceView>(account ? 'create' : 'agent')
 const stageScrollEl = ref<HTMLElement | null>(null)
 const agentScrollEl = ref<HTMLElement | null>(null)
 const agentInputEl = ref<HTMLTextAreaElement | null>(null)
@@ -2325,9 +2328,9 @@ type AgentRuntimeInfo = {
   ai_setup_prompt?: string
 }
 
-const agentEngineStorageKey = 'klong-studio-agent-engine-v1'
-const cliModelsStorageKey = 'klong-studio-cli-models-v1'
-const agentEffortStorageKey = 'klong-studio-agent-effort-v1'
+const agentEngineStorageKey = accountStorageKey('klong-studio-agent-engine-v1')
+const cliModelsStorageKey = accountStorageKey('klong-studio-cli-models-v1')
+const agentEffortStorageKey = accountStorageKey('klong-studio-agent-effort-v1')
 const agentSessions = ref<Array<Record<string, any>>>([])
 const activeAgentSession = ref<Record<string, any> | null>(null)
 const agentRuntimes = ref<AgentRuntimeInfo[]>([
@@ -2584,7 +2587,7 @@ function markImgLoaded(url?: string) {
   if (url) loadedImgUrls.add(url)
 }
 
-const dismissedFailureStorageKey = 'klong-studio-dismissed-failures-v1'
+const dismissedFailureStorageKey = accountStorageKey('klong-studio-dismissed-failures-v1')
 const dismissedFailureKeys = reactive(new Set<string>((() => {
   try {
     const arr = JSON.parse(window.sessionStorage.getItem(dismissedFailureStorageKey) || '[]')
@@ -2968,7 +2971,7 @@ function buildGroupedModelOptions(kind: 'image' | 'video' | 'chat'): SelectOptio
     let models: string[] = []
     if (kind === 'image') {
       models = (conn.models || []).filter((m) => (
-        Boolean(m) && !(String(m).toLowerCase().startsWith('gpt-') && !String(m).toLowerCase().startsWith('gpt-image-'))
+        Boolean(m) && (conn.id === platformId || !(String(m).toLowerCase().startsWith('gpt-') && !String(m).toLowerCase().startsWith('gpt-image-')))
       ))
     } else if (kind === 'video') {
       models = (conn.video_models || []).filter(Boolean)
@@ -4231,7 +4234,7 @@ function insertVideoRefTag() {
 }
 
 // Image Job
-const netPrefsStorageKey = 'klong-studio-net-prefs-v1'
+const netPrefsStorageKey = accountStorageKey('klong-studio-net-prefs-v1')
 const initialNetPrefs = (() => {
   try { return JSON.parse(window.localStorage.getItem(netPrefsStorageKey) || '{}') || {} } catch { return {} }
 })()

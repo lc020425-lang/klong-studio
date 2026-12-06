@@ -1,7 +1,15 @@
 services:
   klong-studio:
-    image: ghcr.io/yukkcat/klong-studio:latest
-    container_name: klong-studio
+    build: .
+    environment:
+      STUDIO_PUBLIC_ORIGIN: ${STUDIO_PUBLIC_ORIGIN:-http://127.0.0.1:8765}
+      STUDIO_PROVIDER_PROXY: ${STUDIO_PROVIDER_PROXY:-}
+      STUDIO_ADMIN_USERNAME: ${STUDIO_ADMIN_USERNAME:-admin}
+      STUDIO_ADMIN_PASSWORD: ${STUDIO_ADMIN_PASSWORD:?Set the initial admin password}
     ports:
-      - "127.0.0.1:8765:80"
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - studio-data:/data
     restart: unless-stopped
+volumes:
+  studio-data:

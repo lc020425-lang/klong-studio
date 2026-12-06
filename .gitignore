@@ -12,3 +12,5 @@ outputs/
 generated.*
 studio.out
 studio.err
+
+.studio-data/

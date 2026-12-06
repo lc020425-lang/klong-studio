@@ -180,9 +180,13 @@ export function getCatalogModel(value: unknown): CatalogModelEntry | undefined {
   return key ? dynamicCatalog.get(key) : undefined
 }
 
+export function isEmbeddingModel(id: string) {
+  return /(?:^|[-_./])embeddings?(?:$|[-_./])/i.test(id)
+}
+
 export function classifyModelKind(value: unknown): ModelKind | null {
   const model = String(value || '').trim().toLocaleLowerCase()
-  if (!MODEL_ID_PATTERN.test(model)) return null
+  if (!MODEL_ID_PATTERN.test(model) || isEmbeddingModel(model)) return null
   if (model.startsWith('gpt-') && !model.startsWith('gpt-image-')) return 'chat'
   const catalogHit = dynamicCatalog.get(model)
   if (catalogHit) return catalogHit.kind
@@ -190,6 +194,7 @@ export function classifyModelKind(value: unknown): ModelKind | null {
     return 'video'
   }
   if (model.startsWith('gpt-image-') && !model.includes('-codex')) return 'image'
+  if (/^imagen(?:-|$)/.test(model)) return 'image'
   if (model.startsWith('nano-banana') || model.startsWith('nana-banana') || model.startsWith('seedream') || model.startsWith('grok-imagine-image')) return 'image'
   if (model.startsWith('gemini-') && (model.includes('image') || model.includes('banana'))) return 'image'
   return 'chat'
@@ -200,15 +205,14 @@ export function imageModelProtocol(value: unknown): ImageModelProtocol | null {
   if (!MODEL_ID_PATTERN.test(model)) return null
   const catalogHit = dynamicCatalog.get(model)
   if (catalogHit && catalogHit.kind === 'image') {
-    if (model.includes('banana') || String(catalogHit.description || '').toLowerCase().includes('仅支持 openai')) {
+    if (String(catalogHit.description || '').toLowerCase().includes('仅支持 openai')) {
       return 'openai'
     }
     return catalogHit.protocol === 'gemini' ? 'gemini' : 'openai'
   }
   if (model.startsWith('gpt-image-') && !model.includes('-codex')) return 'openai'
   if (model.startsWith('nano-banana') || model.startsWith('nana-banana') || model.startsWith('seedream') || model.startsWith('grok-imagine-image')) return 'openai'
-  if (model.startsWith('gemini-') && model.includes('banana')) return 'openai'
-  if (model.startsWith('gemini-') && model.includes('image')) return 'gemini'
+  if (model.startsWith('gemini-') && (model.includes('banana') || model.includes('image'))) return 'gemini'
   return null
 }
 
@@ -314,13 +318,29 @@ export function partitionModels(items: unknown[]) {
   const image_models: string[] = []
   const video_models: string[] = []
   const chat_models: string[] = []
+  const embedding_models: string[] = []
   const all_models: string[] = []
   const seen = new Set<string>()
+  let skipped = 0
   for (const item of items) {
-    const model = String(typeof item === 'string' ? item : (item as Record<string, unknown> | null)?.id || '').trim()
-    if (!model || seen.has(model)) continue
-    const kind = classifyModelKind(model)
-    if (!kind) continue
+    const entry = item as Record<string, unknown> | null
+    const id = typeof item === 'string' ? item : entry?.id
+    const model = typeof id === 'string' ? id.trim() : ''
+    if (seen.has(model)) continue
+    const modalities = (entry?.architecture as { output_modalities?: unknown } | undefined)?.output_modalities ?? entry?.output_modalities
+    if (MODEL_ID_PATTERN.test(model.toLowerCase()) && (isEmbeddingModel(model) || entry?.type === 'embedding'
+      || Array.isArray(modalities) && modalities.includes('embedding'))) {
+      seen.add(model)
+      embedding_models.push(model)
+      continue
+    }
+    let kind = classifyModelKind(model)
+    if (!kind) { skipped++; continue }
+    const outputs = modalities
+    const endpoints = Array.isArray(entry?.supported_endpoint_types) ? entry.supported_endpoint_types : []
+    if ((Array.isArray(outputs) && outputs.includes('video')) || endpoints.includes('video-generation')) kind = 'video'
+    else if ((Array.isArray(outputs) && outputs.includes('image')) || endpoints.includes('image-generation')) kind = 'image'
+    else if (entry?.type === 'image' || entry?.type === 'video' || entry?.type === 'chat') kind = entry.type
     seen.add(model)
     all_models.push(model)
     if (kind === 'image') image_models.push(model)
@@ -328,7 +348,7 @@ export function partitionModels(items: unknown[]) {
     else chat_models.push(model)
   }
   const detected_groups = inferDetectedGroups(all_models)
-  return { all_models, image_models, video_models, chat_models, detected_groups }
+  return { all_models, image_models, video_models, chat_models, embedding_models, detected_groups, skipped }
 }
 
 export function imageModelIds(items: unknown[]): string[] {

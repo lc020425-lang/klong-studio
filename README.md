@@ -2,7 +2,7 @@
   <img src="skills/klong-image/web/public/logo.png" width="96" alt="Klong Studio Logo" />
 </p>
 
-<h1 align="center">小恐龙工作台 (Klong Studio)</h1>
+<h1 align="center">图绘工作台 · Klong Studio 账号版</h1>
 
 <p align="center">面向创作者与开发者的开源 AI 多智能体 + 全系图像生成 + 全系视频生成 + 提示词库一体化工作台 &amp; Agent Skills。</p>
 
@@ -14,12 +14,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981" alt="MIT License" /></a>
 </p>
 
-<p align="center">
-  <a href="https://studio.klong.lat">在线工作台 (studio.klong.lat)</a>
-  &nbsp;|&nbsp; <a href="./docs/deploy.md">AI 一键部署与更新指南</a>
-  &nbsp;|&nbsp; <a href="https://docs.klong.lat">接口文档 (docs.klong.lat)</a>
-  &nbsp;|&nbsp; <a href="https://api.klong.lat/keys">获取 API 密钥</a>
-</p>
+账号版沿用 Klong 创作页。成员用账号密码登录，平台在服务端调用管理员配置的供应商。个人自定义供应商沿用浏览器连接设置。部署与旧图绘账号迁移见 [账号版部署指南](docs/platform.md)。
 
 ---
 
@@ -63,61 +58,9 @@
 
 ---
 
-## 快速部署与一键更新
+## 部署图绘账号版
 
-宿主机只需 `curl` 与 `Docker`（本机联动 CLI 模式只需 `git` 与 `Python 3.10+`，无需安装 Node.js 或任何第三方依赖）。
-
-### 方式一：交互式一键部署 / 一键更新（推荐）
-
-在服务器或本地终端运行以下同一条命令，即可打开中文数字选择菜单（支持选择 **Docker 容器部署**、**本机 Python 部署** 或 **一键无缝更新**）：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/yukkcat/klong-studio/main/deploy/install.sh | bash
-```
-
-无交互极速安装（适合脚本或交给 AI 执行）：
-
-```bash
-# 服务器 / 1Panel Docker 部署（默认监听 127.0.0.1:8765 供反代使用）
-curl -fsSL https://raw.githubusercontent.com/yukkcat/klong-studio/main/deploy/install.sh \
-  | bash -s -- install --mode docker --install-dir /opt/klong-studio --port 8765 --bind 127.0.0.1 --non-interactive
-
-# 日后一键无缝升级至最新镜像（保留所有配置）
-curl -fsSL https://raw.githubusercontent.com/yukkcat/klong-studio/main/deploy/install.sh \
-  | bash -s -- update --install-dir /opt/klong-studio --non-interactive
-```
-
-### 方式二：复制一段话交给 AI 自动部署
-
-直接把下面这段指令复制发给你的 **Claude Code / Codex / Antigravity / Cursor / 1Panel 助手**：
-
-```text
-请参考 https://raw.githubusercontent.com/yukkcat/klong-studio/main/docs/deploy.md 帮我一键部署「小恐龙工作台 (Klong Studio)」，不要影响现有服务；若配置 OpenResty / Nginx 反向代理请将 proxy_read_timeout 与 proxy_send_timeout 设为 600s。
-```
-
-> 完整 1Panel 编排截图级步骤、反向代理防超时配置与多端指南请查看：[docs/deploy.md](./docs/deploy.md)。
-
-### 方式三：手动 Docker Compose（免克隆源码，单文件即起）
-
-在任意目录新建 `docker-compose.yml` 并执行 `docker compose up -d`：
-
-```yaml
-services:
-  klong-studio:
-    image: ghcr.io/yukkcat/klong-studio:latest
-    container_name: klong-studio
-    ports:
-      - "127.0.0.1:8765:80"
-    restart: unless-stopped
-```
-
-| 入口                 | 默认地址 / 说明                                                                 |
-| :------------------- | :------------------------------------------------------------------------------ |
-| 在线演示台           | <https://studio.klong.lat>                                                      |
-| 本地 / 容器默认入口  | `http://127.0.0.1:8765`                                                         |
-| 反向代理超时建议     | OpenResty / Nginx 请设置 `proxy_read_timeout 600s; proxy_send_timeout 600s;`    |
-
----
+克隆本 fork，复制 `.env.example` 为 `.env`，填写管理员初始密码和浏览器访问源，再运行 `docker compose up -d --build`。首次登录后，打开「账户 → 平台供应商」配置地址、密钥和模型。原有成员的 bcrypt 密码哈希可通过迁移命令导入。[部署、验证与迁移](docs/platform.md)
 
 ## 作为 Agent Skill 挂载给 AI 助手
 

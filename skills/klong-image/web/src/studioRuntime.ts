@@ -1,15 +1,17 @@
+import { account, accountStorageKey, connectionFetch, platformBase, platformId } from './platform'
+import { DEFAULT_BASE_URL, apiUrl, cleanBaseUrl, fetchModelList, responseError } from './providerModels'
 import { openDB, type IDBPDatabase } from 'idb'
 import JSZip from 'jszip'
 import {
   BUILTIN_VIDEO_SPECS,
   classifyModelKind,
   imageModelProtocol,
+  isEmbeddingModel,
   inferDetectedGroups,
   isExactImageModel,
   isNanoBananaModel,
   modelQualityOptions,
   normalizeNanoBananaSize,
-  partitionModels,
   updateDynamicModelCatalog,
   videoModelSpec,
   type CatalogModelEntry,
@@ -101,7 +103,6 @@ type PromptRegistrySource = {
 
 const DB_NAME = 'klong-prompt-studio'
 const DB_VERSION = 2
-const DEFAULT_BASE_URL = 'https://api.klong.lat'
 const DEFAULT_MODEL = 'gpt-image-2'
 const MAX_INPUT_IMAGES = 16
 const MAX_INPUT_BYTES = 20 * 1024 * 1024
@@ -603,45 +604,6 @@ function parseBody(options: RequestInit) {
   return JSON.parse(options.body)
 }
 
-function cleanBaseUrl(value: unknown) {
-  const raw = String(value || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
-  let parsed: URL
-  try {
-    parsed = new URL(raw)
-  } catch {
-    throw new Error('API 地址格式不正确')
-  }
-  const localHttp = parsed.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)
-  if (parsed.protocol !== 'https:' && !localHttp) throw new Error('API 地址必须使用 HTTPS；本机 localhost 可使用 HTTP')
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('API 地址不能包含账号、查询参数或片段')
-  return raw.replace(/\/v1$/i, '')
-}
-
-function apiUrl(baseUrl: unknown, path: string) {
-  if (!path.startsWith('/')) throw new Error('API endpoint path must start with /')
-  return `${cleanBaseUrl(baseUrl)}${path}`
-}
-
-async function responseError(response: Response) {
-  const bytes = new Uint8Array(await response.arrayBuffer())
-  const contentType = response.headers.get('Content-Type') || ''
-  const charset = contentType.match(/charset\s*=\s*["']?([^;\s"']+)/i)?.[1] || ''
-  const encodings = Array.from(new Set([charset, 'utf-8', 'gb18030'].filter(Boolean)))
-  let text = ''
-  for (const encoding of encodings) {
-    try {
-      text = new TextDecoder(encoding, { fatal: true }).decode(bytes)
-      break
-    } catch {}
-  }
-  if (!text) text = new TextDecoder('utf-8').decode(bytes)
-  const body = (() => {
-    try { return JSON.parse(text) } catch { return null }
-  })()
-  const message = body?.error?.message || body?.error || body?.message || `HTTP ${response.status}`
-  return new Error(String(message === `HTTP ${response.status}` && text.trim() ? text.trim().slice(0, 1000) : message))
-}
-
 async function dataUrlToBlob(value: string) {
   const response = await fetch(value)
   return response.blob()
@@ -813,6 +775,7 @@ class LocalRuntime implements StudioRuntime {
 
 class BrowserRuntime implements StudioRuntime {
   readonly mode = 'browser' as const
+  private readonly ownerId = account?.id
   private db!: IDBPDatabase
   private promptLibrary?: PromptLibrary
   private catalogCache?: { base_url: string; fetched_at: number; groups: Record<string, string>; models: CatalogModelEntry[] }
@@ -822,7 +785,7 @@ class BrowserRuntime implements StudioRuntime {
   private readonly pendingApprovals = new Map<string, { sessionId: string; resolve: (val: any) => void }>()
 
   async initialize() {
-    this.db = await openDB(DB_NAME, DB_VERSION, {
+    this.db = await openDB(accountStorageKey(DB_NAME), DB_VERSION, {
       upgrade(database) {
         if (!database.objectStoreNames.contains('settings')) database.createObjectStore('settings')
         if (!database.objectStoreNames.contains('connections')) database.createObjectStore('connections', { keyPath: 'id' })
@@ -831,6 +794,17 @@ class BrowserRuntime implements StudioRuntime {
         if (!database.objectStoreNames.contains('agent_sessions')) database.createObjectStore('agent_sessions', { keyPath: 'id' })
       },
     })
+    if (account) {
+      const { models, configured } = account.provider
+      const chatModels = models.chat.filter(id => !isEmbeddingModel(id))
+      const record: StoredConnection = {
+        id: platformId, name: '平台提供', base_url: platformBase, default_model: models.image[0] || '',
+        models: models.image, video_models: models.video, chat_models: chatModels,
+        all_models: [...models.image, ...models.video, ...chatModels],
+        created_at: '', models_synced_at: configured ? nowIso() : '', key_hint: '',
+      }
+      await this.db.put('connections', record)
+    }
     await this.failInterruptedJobs()
     void navigator.storage?.persist?.().catch(() => false)
     await this.catalogSnapshot(false).catch(() => null)
@@ -905,6 +879,9 @@ class BrowserRuntime implements StudioRuntime {
   private async catalogSnapshot(force = false) {
     const snap = await this.settingsSnapshot()
     const baseUrl = cleanBaseUrl(snap.base_url || DEFAULT_BASE_URL)
+    if (baseUrl === platformBase) {
+      return { base_url: baseUrl, fetched_at: Date.now(), models: [], groups: {}, video_specs: BUILTIN_VIDEO_SPECS }
+    }
     if (this.catalogCache && !force && this.catalogCache.base_url === baseUrl && Date.now() - this.catalogCache.fetched_at < 3600_000) {
       return { ...this.catalogCache, video_specs: BUILTIN_VIDEO_SPECS }
     }
@@ -943,7 +920,7 @@ class BrowserRuntime implements StudioRuntime {
         const isVideo = tags.some((t) => t.includes('视频')) || enableGroups.some((g) => g.includes('视频')) || classifyModelKind(id) === 'video'
         const isImage = !isVideo && !textOnly && (tags.some((t) => t.includes('画图')) || endpoints.includes('image-generation') || classifyModelKind(id) === 'image')
         const kind = isVideo ? 'video' : isImage ? 'image' : 'chat'
-        const forceOpenai = desc.toLowerCase().includes('仅支持 openai') || lowerId.includes('banana')
+        const forceOpenai = desc.toLowerCase().includes('仅支持 openai') || (endpoints.includes('image-generation') && !endpoints.includes('gemini'))
         const protocol = isVideo
           ? 'openai-video'
           : isImage
@@ -1027,7 +1004,8 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private connectionPublic(connection: StoredConnection) {
-    const configured = Boolean(connection.key_cipher && connection.key_iv)
+    const managed = Boolean(account && connection.id === platformId)
+    const configured = managed ? Boolean(account?.provider.configured) : Boolean(connection.key_cipher && connection.key_iv)
     return {
       id: connection.id,
       name: connection.name,
@@ -1041,10 +1019,10 @@ class BrowserRuntime implements StudioRuntime {
       m2a_protocol: Boolean(connection.m2a_protocol),
       models_synced_at: connection.models_synced_at || '',
       key_configured: configured,
-      key_source: configured ? 'browser' : 'none',
+      key_source: managed ? 'platform' : configured ? 'browser' : 'none',
       key_hint: configured ? connection.key_hint : '',
       persistent_secret_storage: true,
-      readonly: false,
+      readonly: managed,
     }
   }
 
@@ -1148,16 +1126,21 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async saveConnection(connectionId: string, payload: Record<string, any>) {
+    if (account && connectionId === platformId) throw new Error('平台连接由管理员配置')
     const current = connectionId ? await this.db.get('connections', connectionId) as StoredConnection | undefined : undefined
     const name = String(payload.name || current?.name || '').trim()
     if (!name || name.length > 60) throw new Error('连接名称不能为空且不能超过 60 个字符')
     const defaultModel = String(payload.default_model || current?.default_model || DEFAULT_MODEL).trim()
     if (!defaultModel || defaultModel.length > 120) throw new Error('默认模型不能为空且不能超过 120 个字符')
     const uniq = (v: unknown, fb: string[] = []) => Array.isArray(v) ? [...new Set(v.map(String).filter(Boolean))] : fb
+    const base = cleanBaseUrl(payload.base_url || current?.base_url)
+    if (current?.key_cipher && base !== current.base_url && !String(payload.api_key || '').trim() && !payload.clear_api_key) {
+      throw new Error('更换供应商地址时，请填写对应的新密钥')
+    }
     const record: StoredConnection = {
       id: current?.id || randomId().slice(0, 12),
       name,
-      base_url: cleanBaseUrl(payload.base_url || current?.base_url),
+      base_url: base,
       default_model: defaultModel,
       models: uniq(payload.models, current?.models || []),
       video_models: uniq(payload.video_models, current?.video_models || []),
@@ -1191,6 +1174,7 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async deleteConnection(connectionId: string) {
+    if (account && connectionId === platformId) throw new Error('平台连接由管理员配置')
     await this.db.delete('connections', connectionId)
     const activeId = await this.db.get('settings', 'active-connection-id')
     if (activeId === connectionId) await this.db.delete('settings', 'active-connection-id')
@@ -1208,7 +1192,7 @@ class BrowserRuntime implements StudioRuntime {
       const list = [...(c.all_models || []), ...(c.models || []), ...(c.video_models || []), ...(c.chat_models || [])]
       return list.some((m) => m.toLocaleLowerCase() === lowerTarget)
     }
-    if (autoRoute && lowerTarget) {
+    if (autoRoute && lowerTarget && !(account && requestedId)) {
       const synced = Boolean(connection && ((connection.all_models && connection.all_models.length) || connection.models.length))
       if (!connection || (synced && !hasModel(connection))) {
         const matched = stored.find((c) => Boolean(c.key_cipher && c.key_iv) && hasModel(c))
@@ -1217,6 +1201,11 @@ class BrowserRuntime implements StudioRuntime {
     }
     if (!connection) connection = stored.find((c) => Boolean(c.key_cipher && c.key_iv))
     if (!connection) throw new Error('请先配置一个有效连接')
+    if (connection.id === platformId) {
+      if (!account || account.id !== this.ownerId) throw new Error('登录账号已变更')
+      if (!account.provider.configured) throw new Error('管理员尚未配置平台供应商')
+      return { connection, apiKey: '' }
+    }
     const apiKey = await this.decryptKey(connection)
     if (!apiKey) throw new Error('当前连接没有可用的 API Key')
     return { connection, apiKey }
@@ -1224,20 +1213,13 @@ class BrowserRuntime implements StudioRuntime {
 
   private async fetchModelsBundle(baseUrl: string, apiKey: string) {
     await this.catalogSnapshot(false)
-    const response = await fetch(apiUrl(baseUrl, '/v1/models'), {
-      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-      credentials: 'omit',
-    })
-    if (!response.ok) throw await responseError(response)
-    const data = await response.json()
-    const raw = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : null
-    if (!raw) throw new Error('模型接口响应中没有模型数组')
-    return partitionModels(raw)
+    return fetchModelList(baseUrl, apiKey)
   }
 
   private async testConnection(payload: Record<string, any>) {
     const current = payload.connection_id ? await this.db.get('connections', String(payload.connection_id)) as StoredConnection | undefined : undefined
-    const key = String(payload.api_key || '').trim() || (current ? await this.decryptKey(current) : '')
+    const address = cleanBaseUrl(payload.base_url || current?.base_url)
+    const key = String(payload.api_key || '').trim() || (current?.base_url === address ? await this.decryptKey(current) : '')
     if (!key) throw new Error('请填写 API Key')
     const bundle = await this.fetchModelsBundle(String(payload.base_url || current?.base_url || DEFAULT_BASE_URL), key)
     return {
@@ -1581,7 +1563,8 @@ class BrowserRuntime implements StudioRuntime {
   private async createJob(payload: Record<string, any>): Promise<Record<string, any>> {
     const requestedKind = String(payload.media_type || '').toLowerCase()
     const model = String(payload.model || (requestedKind === 'video' ? 'seedance2.5' : DEFAULT_MODEL)).trim()
-    const isVideo = requestedKind === 'video' || classifyModelKind(model) === 'video'
+    const explicitPlatformImage = requestedKind === 'image' && payload.connection_id === platformId
+    const isVideo = requestedKind === 'video' || (!explicitPlatformImage && classifyModelKind(model) === 'video')
     if (isVideo) return this.createVideoJob(payload, model)
 
     const prompt = String(payload.prompt || '').trim()
@@ -1593,7 +1576,8 @@ class BrowserRuntime implements StudioRuntime {
     }
     const { connection } = await this.resolveConnection(payload.connection_id, model)
     const m2a = payload.protocol === 'm2a' || Boolean(connection.m2a_protocol)
-    const modelProtocol = m2a ? 'm2a' : imageModelProtocol(model)
+    const platformImage = connection.id === platformId && connection.models.includes(model)
+    const modelProtocol = m2a ? 'm2a' : imageModelProtocol(model) ?? (platformImage ? 'openai' : null)
     if (!modelProtocol) throw new Error(`${model} 不是可识别的图片模型`)
     const quality = String(payload.quality || '')
     const supportedQualities = modelQualityOptions(model)
@@ -1731,7 +1715,7 @@ class BrowserRuntime implements StudioRuntime {
       const effectiveRes = (lowerModel === 'grok-imagine-video-1.5' && job.resolution === '1080p' && (safeLastFrame || refs.length > 1))
         ? '720p'
         : job.resolution
-      const submitRes = await fetch(apiUrl(connection.base_url, '/v1/videos'), {
+      const submitRes = await connectionFetch(apiUrl(connection.base_url, '/v1/videos'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1770,7 +1754,7 @@ class BrowserRuntime implements StudioRuntime {
         }
         await new Promise((r) => window.setTimeout(r, 4000))
         try {
-          const pollRes = await fetch(apiUrl(connection.base_url, `/v1/videos/${encodeURIComponent(taskId)}`), {
+          const pollRes = await connectionFetch(apiUrl(connection.base_url, `/v1/videos/${encodeURIComponent(taskId)}`), {
             headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
             credentials: 'omit',
           })
@@ -1803,13 +1787,18 @@ class BrowserRuntime implements StudioRuntime {
       let directHost = ''
       try { baseHost = new URL(connection.base_url).host.toLowerCase() } catch {}
       try { if (directUrl) directHost = new URL(directUrl).host.toLowerCase() } catch {}
-      const directNeedsAuth = Boolean(directUrl && ((baseHost && directHost === baseHost) || directUrl.includes('/v1/videos/')))
-      let dlRes = await fetch(
-        directUrl || contentEndpoint,
-        { headers: (!directUrl || directNeedsAuth) ? { Authorization: `Bearer ${apiKey}` } : {}, credentials: 'omit' },
-      )
+      const directNeedsAuth = Boolean(apiKey && directUrl && baseHost && directHost === baseHost)
+      let dlRes: Response
+      try {
+        dlRes = await connectionFetch(directUrl || contentEndpoint, {
+          headers: (!directUrl || directNeedsAuth) ? { Authorization: `Bearer ${apiKey}` } : {}, credentials: 'omit',
+        })
+      } catch (error) {
+        if (!directUrl || directUrl === contentEndpoint) throw error
+        dlRes = await connectionFetch(contentEndpoint, { headers: { Authorization: `Bearer ${apiKey}` }, credentials: 'omit' })
+      }
       if (!dlRes.ok && directUrl && directUrl !== contentEndpoint) {
-        dlRes = await fetch(contentEndpoint, { headers: { Authorization: `Bearer ${apiKey}` }, credentials: 'omit' })
+        dlRes = await connectionFetch(contentEndpoint, { headers: { Authorization: `Bearer ${apiKey}` }, credentials: 'omit' })
       }
       if (!dlRes.ok) throw await responseError(dlRes)
       const blob = await dlRes.blob()
@@ -1989,7 +1978,7 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async generateWithRetry(job: Record<string, any>, payload: Record<string, any>, index: number) {
-    const maxRetries = Math.max(0, Math.min(3, Number(payload.retries ?? 0)))
+    const maxRetries = job.connection_id === platformId ? 0 : Math.max(0, Math.min(3, Number(payload.retries ?? 0)))
     let lastErr: any = null
     for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
       try {
@@ -2029,10 +2018,11 @@ class BrowserRuntime implements StudioRuntime {
         const generationConfig: Record<string, any> = {}
         if (delivery === 'url') generationConfig.responseModalities = ['TEXT']
         else if (delivery === 'b64') generationConfig.responseModalities = ['IMAGE']
+        else if (connection.id === platformId) generationConfig.responseModalities = ['TEXT', 'IMAGE']
         if (Object.keys(imageConfig).length) generationConfig.imageConfig = imageConfig
         const headers: Record<string, string> = { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' }
         if (!connection.base_url.toLowerCase().includes('googleapis.com')) headers.Authorization = `Bearer ${apiKey}`
-        const response = await fetch(apiUrl(connection.base_url, `/v1beta/models/${encodeURIComponent(job.model)}:generateContent`), {
+        const response = await connectionFetch(apiUrl(connection.base_url, `/v1beta/models/${encodeURIComponent(job.model)}:generateContent`), {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -2057,7 +2047,7 @@ class BrowserRuntime implements StudioRuntime {
 
       let response: Response
       if (protocol === 'm2a') {
-        response = await fetch(apiUrl(connection.base_url, '/v1/images/generations'), {
+        response = await connectionFetch(apiUrl(connection.base_url, '/v1/images/generations'), {
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}`, 'X-Media2API-Protocol': 'MEDIA2API', 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2105,11 +2095,11 @@ class BrowserRuntime implements StudioRuntime {
           const maskBlob = await inputImageBlob(String(payload.mask_image), 0)
           body.append('mask', maskBlob, 'mask.png')
         }
-        response = await fetch(apiUrl(connection.base_url, '/v1/images/edits'), {
+        response = await connectionFetch(apiUrl(connection.base_url, '/v1/images/edits'), {
           method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, body, credentials: 'omit', signal: controller.signal,
         })
       } else {
-        response = await fetch(apiUrl(connection.base_url, '/v1/images/generations'), {
+        response = await connectionFetch(apiUrl(connection.base_url, '/v1/images/generations'), {
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2605,7 +2595,7 @@ class BrowserRuntime implements StudioRuntime {
         const stepTimer = window.setTimeout(() => stepTimeoutCtrl.abort(), 110_000)
         let res: Response
         try {
-          res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
+          res = await connectionFetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
             method: 'POST',
             headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
             body: JSON.stringify(reqBody),
@@ -2614,7 +2604,7 @@ class BrowserRuntime implements StudioRuntime {
           })
           if (!res.ok && reqBody.reasoning_effort && [400, 422].includes(res.status)) {
             delete reqBody.reasoning_effort
-            res = await fetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
+            res = await connectionFetch(apiUrl(connection.base_url, '/v1/chat/completions'), {
               method: 'POST',
               headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
               body: JSON.stringify(reqBody),

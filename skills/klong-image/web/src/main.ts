@@ -1,6 +1,11 @@
 import { createApp } from 'vue'
 import './icons'
-import App from './App.vue'
+import AccountShell from './components/AccountShell.vue'
 import './styles.css'
 
-createApp(App).mount('#app')
+const token = document.querySelector<HTMLMetaElement>('meta[name="klong-token"]')?.content
+if (token && token !== '__KLONG_TOKEN__') {
+  import('./App.vue').then(({ default: App }) => createApp(App).mount('#app'))
+} else {
+  createApp(AccountShell).mount('#app')
+}
