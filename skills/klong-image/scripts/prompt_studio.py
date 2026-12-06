@@ -2615,9 +2615,42 @@ class Jobs:
             environment["PYTHONUTF8"] = "1"
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=environment)
             assert process.stderr is not None
+            partial_images: list[dict[str, Any]] = []
             for line in process.stderr:
+                stripped = line.strip()
+                if stripped.startswith("[partial_json] "):
+                    try:
+                        p_item = json.loads(stripped[len("[partial_json] "):])
+                        if isinstance(p_item, dict):
+                            partial_images.append(p_item)
+                            partial_images.sort(key=lambda x: int(x.get("index") or 0))
+                            decorated_partial = self.gallery._decorate_media_list(partial_images)
+                            with self.lock:
+                                running_batch = {**batch, "status": "running"}
+                                live_merged = merge_generation_batch(
+                                    previous_result,
+                                    previous_batches,
+                                    running_batch,
+                                    {
+                                        "media_type": "image",
+                                        "model": job["model"],
+                                        "requested": batch["count"],
+                                        "concurrency": batch["concurrency"],
+                                        "succeeded": len(decorated_partial),
+                                        "failed": 0,
+                                        "images": decorated_partial,
+                                        "failures": [],
+                                    },
+                                    "running",
+                                )
+                                live_merged["media_type"] = "image"
+                                job["result"] = live_merged
+                                job["updated_at"] = now_iso()
+                    except ValueError:
+                        pass
+                    continue
                 with self.lock:
-                    job["progress"] = (job["progress"] + [line.strip()])[-80:]
+                    job["progress"] = (job["progress"] + [stripped])[-80:]
             stdout = process.stdout.read() if process.stdout else ""
             return_code = process.wait()
             try:

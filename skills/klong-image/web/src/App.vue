@@ -372,7 +372,7 @@
                             </div>
 
                             <div
-                              v-else-if="agentJobsById[jref.id].status === 'failed'"
+                              v-else-if="agentJobsById[jref.id].status === 'failed' && !(agentJobsById[jref.id].result?.images?.length)"
                               class="ka-plan-error"
                             >
                               <span style="flex: 1; min-width: 0; word-break: break-word">{{ agentJobsById[jref.id].error || '生成任务未完成' }}</span>
@@ -936,8 +936,8 @@
                   v-else-if="job.result?.images?.length"
                   class="ka-masonry"
                   :class="{
-                    'is-single': job.result.images.length === 1,
-                    'is-pair': job.result.images.length === 2,
+                    'is-single': Math.max(job.result.images.length, Number(job.count) || 1) === 1,
+                    'is-pair': Math.max(job.result.images.length, Number(job.count) || 1) === 2,
                   }"
                 >
                   <article v-for="img in job.result.images" :key="img.index" class="ka-art-card">
@@ -971,6 +971,14 @@
                       </div>
                     </template>
                   </article>
+                  <div
+                    v-for="remIdx in (['queued', 'running'].includes(job.status) ? Math.max(0, (Number(job.count) || 1) - job.result.images.length) : 0)"
+                    :key="`rem-${remIdx}`"
+                    class="ka-stage-skeleton"
+                  >
+                    <Icon icon="lucide:loader-circle" class="spin" width="16" height="16" />
+                    <span>正在渲染第 {{ job.result.images.length + remIdx }} 张 ({{ elapsed }}s)</span>
+                  </div>
                 </div>
               </template>
 
@@ -3648,6 +3656,12 @@ function insertVideoRefTag() {
 }
 
 // Image Job
+function recommendedImageConcurrency(modelId: string, count: number): number {
+  const low = String(modelId || '').toLowerCase()
+  if (low.startsWith('gpt-image-')) return 1
+  return Math.max(1, Math.min(count, 2))
+}
+
 function normalizeModel() {
   const qualities = modelQualityOptions(form.model)
   if (qualities.length && !qualities.includes(form.quality)) {
@@ -3659,7 +3673,7 @@ function normalizeModel() {
   if (String(form.model || '').toLowerCase().startsWith('grok-imagine-image')) {
     form.count = 1
   }
-  form.concurrency = Math.max(1, Number(form.count) || 1)
+  form.concurrency = recommendedImageConcurrency(form.model, Math.max(1, Number(form.count) || 1))
 }
 
 function startNewCreation() {
@@ -3723,7 +3737,7 @@ async function createJob() {
         image_size: (isGeminiModel.value || !form.size) ? form.image_size : '',
         quality: (qualities.length && form.quality !== 'auto') ? form.quality : '',
         count,
-        concurrency: count,
+        concurrency: recommendedImageConcurrency(form.model, count),
         input_images: inputImageData,
         ...(maskImageData ? { mask_image: maskImageData } : {}),
         ...(form.output_format === 'gif'

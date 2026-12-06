@@ -2115,7 +2115,7 @@ class AgentManager:
                     "aspect_ratio": ratio,
                     "image_size": res if res in {"1K", "2K", "4K"} else "",
                     "count": count,
-                    "concurrency": min(2, count),
+                    "concurrency": 1 if img_model.lower().startswith("gpt-image-") else min(2, count),
                     "reference_asset_ids": ref_ids,
                     "filename": "agent-image",
                 })

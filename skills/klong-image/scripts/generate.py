@@ -12,6 +12,7 @@ import os
 import random
 import re
 import secrets
+import socket
 import ssl
 import struct
 import sys
@@ -106,6 +107,66 @@ def _ssl_context() -> ssl.SSLContext:
     if ignore_eof:
         ctx.options |= ignore_eof
     return ctx
+
+
+def _enable_tcp_keepalive(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPALIVE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15)
+        elif hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
+    except OSError:
+        pass
+
+
+class _KeepAliveHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_tcp_keepalive(self.sock)
+
+
+class _KeepAliveHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_tcp_keepalive(self.sock)
+
+
+class _KeepAliveHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_KeepAliveHTTPConnection, req)
+
+
+class _KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_KeepAliveHTTPSConnection, req, context=self._context)
+
+
+def _open_url(request: urllib.request.Request, timeout: int) -> Any:
+    opener = urllib.request.build_opener(
+        _KeepAliveHTTPHandler(),
+        _KeepAliveHTTPSHandler(context=_ssl_context()),
+    )
+    return opener.open(request, timeout=timeout)
+
+
+def _format_network_error(exc: BaseException, elapsed: float) -> str:
+    reason = getattr(exc, "reason", exc)
+    text = str(reason)
+    if isinstance(exc, http.client.RemoteDisconnected) or "Remote end closed connection without response" in text:
+        if elapsed >= 55.0:
+            return (
+                f"连接在 {elapsed:.0f}s 无首字节返回后被中间代理或网关断开 "
+                f"(若开启了 Clash/系统代理，建议将 api.klong.lat 设为 DIRECT 直连，或改用 -1k 快速档)"
+            )
+        return "远端连接未返回响应即断开，请稍后重试"
+    return f"Network error: {reason}"
 
 
 class ImageTaskError(RuntimeError):
@@ -354,19 +415,19 @@ def multipart_body(
 
 
 def request_multipart(url: str, api_key: str, body: bytes, boundary: str, timeout: int) -> dict | list:
+    started = time.monotonic()
     request = urllib.request.Request(
         url,
         data=body,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Connection": "close",
             "User-Agent": USER_AGENT,
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
+        with _open_url(request, timeout=timeout) as response:
             return json.loads(decode_response_text(read_limited(response), response.headers))
     except urllib.error.HTTPError as exc:
         detail = decode_response_text(exc.read(4096), exc.headers)
@@ -375,20 +436,20 @@ def request_multipart(url: str, api_key: str, body: bytes, boundary: str, timeou
             raise TransientError(error) from exc
         raise RuntimeError(error) from exc
     except (urllib.error.URLError, ssl.SSLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise TransientError(f"Network error: {reason}") from exc
+        raise TransientError(_format_network_error(exc, time.monotonic() - started)) from exc
 
 
 def request_json(url: str, headers: dict[str, str], payload: dict | None, timeout: int) -> dict | list:
+    started = time.monotonic()
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
         data=data,
-        headers={"User-Agent": USER_AGENT, "Connection": "close", **headers},
+        headers={"User-Agent": USER_AGENT, **headers},
         method="GET" if data is None else "POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
+        with _open_url(request, timeout=timeout) as response:
             return json.loads(decode_response_text(read_limited(response), response.headers))
     except urllib.error.HTTPError as exc:
         detail = decode_response_text(exc.read(4096), exc.headers)
@@ -397,8 +458,7 @@ def request_json(url: str, headers: dict[str, str], payload: dict | None, timeou
             raise TransientError(error) from exc
         raise RuntimeError(error) from exc
     except (urllib.error.URLError, ssl.SSLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise TransientError(f"Network error: {reason}") from exc
+        raise TransientError(_format_network_error(exc, time.monotonic() - started)) from exc
 
 
 def fetch_raw_models(base_url: str, api_key: str, timeout: int) -> list[str]:
@@ -1070,7 +1130,10 @@ def main() -> int:
             for future in as_completed(futures):
                 index = futures[future]
                 try:
-                    results.append(future.result())
+                    item_res = future.result()
+                    results.append(item_res)
+                    if not args.no_progress:
+                        print(f"[partial_json] {json.dumps(item_res, ensure_ascii=False)}", file=sys.stderr, flush=True)
                 except ImageTaskError as exc:
                     failures.append({
                         "index": index,
