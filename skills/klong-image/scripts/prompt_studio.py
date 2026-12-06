@@ -2054,8 +2054,9 @@ class Gallery:
 
 def derive_smart_job_title(prompt: object, custom_filename: object = "", media_type: str = "image") -> str:
     raw_name = clean(custom_filename)
-    generic_names = {"generated", "video", "image", "output", "创作任务", "视频任务", "未命名任务"}
-    if raw_name and raw_name.lower() not in generic_names and not re.match(r"^(创作任务|视频任务|历史任务)\s+[A-Za-z0-9_-]+$", raw_name):
+    generic_names = {"generated", "video", "image", "output", "agent-image", "agent-video", "创作任务", "视频任务", "未命名任务"}
+    is_auto_slug = bool(re.match(r"^(generated|video|image|output|agent-image|agent-video)(?:[-_][A-Za-z0-9_-]+)+$", raw_name, re.IGNORECASE))
+    if raw_name and raw_name.lower() not in generic_names and not is_auto_slug and not re.match(r"^(创作任务|视频任务|历史任务)\s+[A-Za-z0-9_-]+$", raw_name):
         return raw_name[:48]
     txt = str(prompt or "").strip()
     txt = re.sub(r"(<Picture\s*\d+>|@图\d+|\*\*|`)", " ", txt, flags=re.IGNORECASE)

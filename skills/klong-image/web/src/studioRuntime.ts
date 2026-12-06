@@ -135,8 +135,9 @@ function randomId() {
 
 export function deriveSmartJobTitle(prompt: unknown, customFilename: unknown = '', mediaType: 'image' | 'video' = 'image'): string {
   const rawName = String(customFilename || '').trim()
-  const generic = new Set(['generated', 'video', 'image', 'output', '创作任务', '视频任务', '未命名任务'])
-  if (rawName && !generic.has(rawName.toLowerCase()) && !/^(创作任务|视频任务|历史任务)\s+[A-Za-z0-9_-]+$/i.test(rawName)) {
+  const generic = new Set(['generated', 'video', 'image', 'output', 'agent-image', 'agent-video', '创作任务', '视频任务', '未命名任务'])
+  const isAutoSlug = /^(generated|video|image|output|agent-image|agent-video)(?:[-_][A-Za-z0-9_-]+)+$/i.test(rawName)
+  if (rawName && !generic.has(rawName.toLowerCase()) && !isAutoSlug && !/^(创作任务|视频任务|历史任务)\s+[A-Za-z0-9_-]+$/i.test(rawName)) {
     return rawName.slice(0, 48)
   }
   let txt = String(prompt || '').trim()
