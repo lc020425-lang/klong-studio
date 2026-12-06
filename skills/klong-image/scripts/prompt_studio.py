@@ -2372,7 +2372,8 @@ class Jobs:
         connection: dict[str, Any],
         model_info: dict[str, Any],
     ) -> dict[str, Any]:
-        count, concurrency = int(payload.get("count", 1)), int(payload.get("concurrency", 1))
+        count = int(payload.get("count", 1))
+        concurrency = int(payload.get("concurrency") or min(count, 8))
         if not 1 <= count <= 100 or not 1 <= concurrency <= count:
             raise ValueError("count must be 1-100 and concurrency must be between 1 and count")
 

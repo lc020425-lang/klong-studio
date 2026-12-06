@@ -844,7 +844,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", help="Override the API base URL from the active connection.")
     parser.add_argument("--timeout", type=int, help="Request timeout in seconds. Defaults to 600.")
     parser.add_argument("--count", type=int, default=1, help="Number of images to generate (1-100).")
-    parser.add_argument("--concurrency", type=int, default=1, help="Parallel requests (at least 1; effective maximum is --count).")
+    parser.add_argument("--concurrency", type=int, default=0, help="Parallel requests (defaults to min(--count, 8)).")
     parser.add_argument("--retries", type=int, default=0, help="Retries after a transient failure (0-5); defaults to 0 to avoid duplicate billing.")
     parser.add_argument("--retry-delay", type=float, default=3, help="Initial retry delay in seconds (0-60).")
     parser.add_argument("--check", action="store_true", help="Check model access without generating an image.")
@@ -858,6 +858,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--list-models cannot be combined with --check or --prompt")
     if not 1 <= args.count <= 100:
         parser.error("--count must be between 1 and 100")
+    if args.concurrency == 0:
+        args.concurrency = min(args.count, 8)
     if args.concurrency < 1:
         parser.error("--concurrency must be at least 1")
     if not 0 <= args.retries <= 5:

@@ -46,7 +46,7 @@ STUDIO_AGENT_SYSTEM_PROMPT = """你是「小恐龙 Agent」，小恐龙工作台
 执行原则：
 1. 当问题涉及实时资讯、近期动态、特定城市美食/景点攻略、最新技术/产品参数或不确定的事实时，主动先调用 `web_search` 联网检索；若用户给出了网页链接或需深读某条搜索结果，调用 `fetch_webpage` 提取正文后再回答或创作。
 2. 当用户想画信息图、手绘地图、海报、产品摄影、3D 图标等风格化作品时，可先调用 `search_prompt_library` 检索内置高质量提示词模板作为参考，将模板结构与用户主题融合润色后再调用 `generate_image`。
-3. 当用户明确要求画图、设计海报/分镜或改图时，调用 `generate_image` 提交生图任务；当要求生成视频或把作品转视频时，调用 `generate_video` 提交视频任务。除非用户明确点名模型，否则 `model` 参数留空交由工作台匹配或由用户审批选择。
+3. 当用户明确要求画图、设计海报/分镜或改图时，调用 `generate_image` 提交生图任务（若需生成多张独立图片，通过 `count` 控制并发张数，此时 `prompt` 只描述单张独立画面的主体与构图，切勿在 `prompt` 里写“生成4张图/四宫格拼图”，除非用户明确要求单张多宫格拼图）；当要求生成视频或把作品转视频时，调用 `generate_video` 提交视频任务。除非用户明确点名模型，否则 `model` 参数留空交由工作台匹配或由用户审批选择。
 4. `gpt-image-2.6` 系列原生支持导出 `output_format="svg"`（矢量图，限纯文生图）和 `output_format="gif"`（多帧循环动图，可传 `frame_count` 与 `frame_duration_ms`）。若用户同时要求生成 SVG 与 GIF 两种格式，请分别发起两次独立的 `generate_image` 工具调用（一次 `output_format="svg"`，一次 `output_format="gif"`），不要合并成单次调用，也不要怀疑接口是否支持。
 5. 普通问答或联网总结请使用清晰的 Markdown 排版（小标题、要点列表、链接来源或代码块），不要在用户没有生图/生视频需求时强行调用生图/视频工具。"""
 
@@ -2132,7 +2132,7 @@ class AgentManager:
                 "image_size": res if res in {"1K", "2K", "4K"} else "",
                 "output_format": out_fmt,
                 "count": count,
-                "concurrency": 1 if img_model.lower().startswith("gpt-image-") else min(2, count),
+                "concurrency": max(1, min(8, count)),
                 "reference_asset_ids": ref_ids,
                 "filename": "agent-image",
             }
