@@ -912,11 +912,18 @@
             <header class="ka-stage-head">
               <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap">
                 <template v-if="job">
-                  <strong>{{ job.result?.images?.length || job.count || 1 }} 张画作</strong>
+                  <strong style="max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    {{ deriveSmartJobTitle(job.prompt, job.name, 'image') }}
+                  </strong>
+                  <span class="ka-pill">{{ stageBatchImageCount || job.count || 1 }} 张画作</span>
                   <span v-if="job.connection_name" class="ka-pill">{{ job.connection_name }}</span>
                   <span class="ka-pill">{{ selectedSizeLabel || job.model }}</span>
                   <span v-if="elapsed" class="ka-pill">{{ elapsed }}s</span>
-                  <span v-if="job.status === 'completed'" class="ka-pill ok">已完成</span>
+                  <span v-if="['queued', 'running'].includes(job.status)" class="ka-pill">生成中</span>
+                  <span v-else-if="stageBatchImageCount > 0 && !visibleBatchFailures.length" class="ka-pill ok">已完成</span>
+                  <span v-else-if="stageBatchImageCount > 0 && visibleBatchFailures.length" class="ka-pill">
+                    完成 {{ stageBatchImageCount }} 张 / {{ visibleBatchFailures.length }} 张待处理
+                  </span>
                 </template>
                 <template v-else>
                   <strong>画作舞台</strong>
@@ -925,14 +932,16 @@
               </div>
 
               <div style="display: flex; align-items: center; gap: 8px">
-                <CustomSelect
-                  v-if="imageHistoryItems.length"
-                  :model-value="job?.id || ''"
-                  :options="imageHistorySelectOptions"
-                  variant="compact"
-                  placeholder="近期作品墙"
-                  :min-menu-width="240"
-                  @update:model-value="onPickImageHistory(String($event))"
+                <StageHistoryPopover
+                  :items="imageHistoryItems"
+                  :active-id="job?.id || ''"
+                  media-type="image"
+                  wall-label="近期作品墙"
+                  panel-title="图片创作记录"
+                  @select="onPickImageHistory"
+                  @refill="refillFromImageHistory"
+                  @delete="deleteHistoryJobItem"
+                  @delete-many="deleteHistoryJobIds"
                 />
                 <button v-if="job" type="button" class="ka-btn sm" @click="startNewCreation">新建</button>
               </div>
@@ -940,91 +949,207 @@
 
             <div class="ka-stage-body">
               <template v-if="job">
-                <div v-if="job.error" class="ka-error-banner">
-                  {{ job.error }}
-                </div>
-
-                <div v-if="['queued', 'running'].includes(job.status) && !(job.result?.images?.length)" class="ka-plan-grid" :class="{ single: (job.count || 1) === 1 }">
-                  <div
-                    v-for="i in Math.max(1, Number(job.count) || 1)"
-                    :key="i"
-                    class="ka-stage-skeleton"
-                  >
-                    <Icon icon="lucide:loader-circle" class="spin" width="16" height="16" />
-                    <span>正在渲染第 {{ i }} 张 ({{ elapsed }}s)</span>
-                  </div>
-                </div>
-
+                <!-- Whole-batch failure (0 images & not running) -->
                 <div
-                  v-else-if="job.result?.images?.length"
-                  class="ka-masonry"
-                  :class="{
-                    'is-single': Math.max(job.result.images.length, Number(job.count) || 1) === 1,
-                    'is-pair': Math.max(job.result.images.length, Number(job.count) || 1) === 2,
-                  }"
+                  v-if="stageBatchImageCount === 0 && !['queued', 'running'].includes(job.status) && visibleBatchFailures.length"
+                  class="ka-stage-error-wrap"
                 >
-                  <article v-for="img in job.result.images" :key="img.index" class="ka-art-card">
-                    <img v-if="img.url" :src="img.url" alt="" style="cursor: zoom-in" @click="openGeneratedImage(img)" />
-                    <template v-if="img.url">
-                      <div class="ka-card-scrim" aria-hidden="true"></div>
-                      <div class="ka-hover-dock" @click.stop>
-                        <button
-                          type="button"
-                          class="ka-dock-btn"
-                          title="设为参考图继续精修"
-                          @click="sendAssetToImage({ id: img.id, name: `结果 ${img.index}`, url: img.url, prompt: job.prompt })"
-                        >
-                          <Icon icon="lucide:image-plus" width="13" height="13" />
-                          <span>参考图</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="ka-dock-btn"
-                          title="以此图作为首帧生成视频"
-                          @click="sendAssetToVideo({ id: img.id, name: `结果 ${img.index}`, url: img.url, remote_url: img.remote_url, prompt: job.prompt })"
-                        >
-                          <Icon icon="lucide:clapperboard" width="13" height="13" />
-                          <span>转视频</span>
-                        </button>
-                        <span class="ka-dock-sep" aria-hidden="true"></span>
-                        <a :href="downloadHref(img.url)" download class="ka-dock-btn" title="下载原图">
-                          <Icon icon="lucide:download" width="13" height="13" />
-                          <span>下载</span>
-                        </a>
-                      </div>
-                    </template>
-                  </article>
-                  <div
-                    v-for="remIdx in (['queued', 'running'].includes(job.status) ? Math.max(0, (Number(job.count) || 1) - job.result.images.length) : 0)"
-                    :key="`rem-${remIdx}`"
-                    class="ka-stage-skeleton"
-                  >
-                    <Icon icon="lucide:loader-circle" class="spin" width="16" height="16" />
-                    <span>正在渲染第 {{ job.result.images.length + remIdx }} 张 ({{ elapsed }}s)</span>
+                  <div class="ka-stage-error-card">
+                    <button
+                      type="button"
+                      class="ka-slot-err-close"
+                      title="关闭报错提示"
+                      @click="dismissAllCurrentJobErrors"
+                    >
+                      <Icon icon="lucide:x" width="14" height="14" />
+                    </button>
+                    <div class="ka-stage-err-badge">
+                      <Icon icon="lucide:triangle-alert" width="18" height="18" />
+                    </div>
+                    <strong class="ka-stage-err-title">{{ parseFriendlyJobError(visibleBatchFailures[0].error).title }}</strong>
+                    <p class="ka-stage-err-desc">{{ parseFriendlyJobError(visibleBatchFailures[0].error).summary }}</p>
+                    <details v-if="parseFriendlyJobError(visibleBatchFailures[0].error).hasExtraRaw" class="ka-err-raw-details">
+                      <summary>查看接口原始详情</summary>
+                      <pre>{{ visibleBatchFailures[0].error }}</pre>
+                    </details>
+                    <div class="ka-stage-err-actions">
+                      <button type="button" class="ka-btn sm primary" :disabled="submitting" @click="createJob">
+                        <Icon icon="lucide:rotate-ccw" width="13" height="13" />
+                        <span>重新生成</span>
+                      </button>
+                      <button type="button" class="ka-btn sm danger" @click="deleteCurrentImageJob">
+                        <Icon icon="lucide:trash-2" width="13" height="13" />
+                        <span>删除此条记录</span>
+                      </button>
+                      <button type="button" class="ka-btn sm" @click="dismissAllCurrentJobErrors">关闭</button>
+                    </div>
                   </div>
+                </div>
+
+                <!-- Ordered Left-to-Right Equal-Ratio Batch Grid (Images + Shimmer Skeletons + Slot Error Cards) -->
+                <div
+                  v-else
+                  class="ka-batch-grid"
+                  :class="batchGridClass"
+                >
+                  <template v-for="slot in stageBatchSlots" :key="slot.key">
+                    <!-- 1) Completed Image Slot -->
+                    <article
+                      v-if="slot.kind === 'image' && slot.image"
+                      class="ka-art-card is-batch-card"
+                      :class="{ 'is-single-hero': stageBatchSlots.length === 1 }"
+                      :style="stageBatchSlots.length > 1 ? { aspectRatio: batchCardAspectCss } : undefined"
+                    >
+                      <div v-if="!isImgLoaded(slot.image.url)" class="ka-img-shimmer" aria-hidden="true"></div>
+                      <img
+                        v-if="slot.image.url"
+                        :src="slot.image.url"
+                        alt=""
+                        class="ka-progressive-img"
+                        :class="{ 'is-loaded': isImgLoaded(slot.image.url) }"
+                        style="cursor: zoom-in"
+                        @load="markImgLoaded(slot.image.url)"
+                        @error="markImgLoaded(slot.image.url)"
+                        @click="openGeneratedImage(slot.image)"
+                      />
+                      <template v-if="slot.image.url">
+                        <div class="ka-card-scrim" aria-hidden="true"></div>
+                        <div class="ka-hover-dock" @click.stop>
+                          <button
+                            type="button"
+                            class="ka-dock-btn"
+                            title="设为参考图继续精修"
+                            @click="sendAssetToImage({ id: slot.image.id, name: `结果 ${slot.image.index}`, url: slot.image.url, prompt: job.prompt })"
+                          >
+                            <Icon icon="lucide:image-plus" width="13" height="13" />
+                            <span>参考图</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="ka-dock-btn"
+                            title="以此图作为首帧生成视频"
+                            @click="sendAssetToVideo({ id: slot.image.id, name: `结果 ${slot.image.index}`, url: slot.image.url, remote_url: slot.image.remote_url, prompt: job.prompt })"
+                          >
+                            <Icon icon="lucide:clapperboard" width="13" height="13" />
+                            <span>转视频</span>
+                          </button>
+                          <span class="ka-dock-sep" aria-hidden="true"></span>
+                          <a :href="downloadHref(slot.image.url)" download class="ka-dock-btn" title="下载原图">
+                            <Icon icon="lucide:download" width="13" height="13" />
+                            <span>下载</span>
+                          </a>
+                        </div>
+                      </template>
+                    </article>
+
+                    <!-- 2) Live Rendering Skeleton Slot -->
+                    <div
+                      v-else-if="slot.kind === 'loading'"
+                      class="ka-batch-skeleton-card"
+                      :style="{ aspectRatio: batchCardAspectCss }"
+                    >
+                      <div class="ka-img-shimmer" aria-hidden="true"></div>
+                      <div class="ka-skeleton-center">
+                        <div class="ka-skeleton-ring">
+                          <Icon icon="lucide:loader-circle" class="spin" width="17" height="17" />
+                        </div>
+                        <strong class="ka-skeleton-title">正在渲染第 {{ slot.displayIndex }} 张</strong>
+                        <span class="ka-skeleton-sub">{{ elapsed }}s</span>
+                      </div>
+                    </div>
+
+                    <!-- 3) Per-Slot Dismissible & Retryable Error Card -->
+                    <article
+                      v-else-if="slot.kind === 'error' && slot.parsedError"
+                      class="ka-slot-error-card"
+                      :style="{ aspectRatio: batchCardAspectCss }"
+                    >
+                      <header class="ka-slot-err-head">
+                        <div class="ka-slot-err-badge">
+                          <Icon icon="lucide:triangle-alert" width="13.5" height="13.5" />
+                          <span>第 {{ slot.displayIndex }} 张未完成</span>
+                        </div>
+                        <button
+                          type="button"
+                          class="ka-slot-err-close"
+                          title="移除此张报错卡片"
+                          @click="dismissBatchFailure(slot.failureKey!)"
+                        >
+                          <Icon icon="lucide:x" width="13.5" height="13.5" />
+                        </button>
+                      </header>
+
+                      <div class="ka-slot-err-body">
+                        <strong class="ka-slot-err-title">{{ slot.parsedError.title }}</strong>
+                        <p class="ka-slot-err-desc">{{ slot.parsedError.summary }}</p>
+                      </div>
+
+                      <footer class="ka-slot-err-foot">
+                        <button
+                          type="button"
+                          class="ka-btn sm primary"
+                          :disabled="submitting"
+                          @click="retryFailedBatchSlot(slot.failureKey!)"
+                        >
+                          <Icon icon="lucide:rotate-ccw" width="12.5" height="12.5" />
+                          <span>补画此张</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="ka-btn sm"
+                          @click="dismissBatchFailure(slot.failureKey!)"
+                        >
+                          <span>移除</span>
+                        </button>
+                      </footer>
+                    </article>
+                  </template>
                 </div>
               </template>
 
-              <div v-else-if="boardImageAssets.length" class="ka-masonry">
-                <article v-for="img in boardImageAssets" :key="img.id" class="ka-art-card">
-                  <img :src="img.url" :alt="img.name" loading="lazy" style="cursor: zoom-in" @click="openGalleryImage(img)" />
-                  <div class="ka-card-scrim" aria-hidden="true"></div>
-                  <div class="ka-hover-dock" @click.stop>
-                    <button type="button" class="ka-dock-btn" title="设为参考图继续精修" @click="sendAssetToImage(img)">
-                      <Icon icon="lucide:image-plus" width="13" height="13" />
-                      <span>参考图</span>
-                    </button>
-                    <button type="button" class="ka-dock-btn" title="以此图作为首帧生成视频" @click="sendAssetToVideo(img)">
-                      <Icon icon="lucide:clapperboard" width="13" height="13" />
-                      <span>转视频</span>
-                    </button>
-                    <span class="ka-dock-sep" aria-hidden="true"></span>
-                    <a :href="downloadHref(img.url)" :download="img.name" class="ka-dock-btn" title="下载原图">
-                      <Icon icon="lucide:download" width="13" height="13" />
-                      <span>下载</span>
-                    </a>
-                  </div>
-                </article>
+              <!-- Idle Artwork Wall: True Horizontal-First Balanced Masonry -->
+              <div v-else-if="boardImageAssets.length" class="ka-true-masonry">
+                <div
+                  v-for="(col, colIdx) in balancedBoardColumns"
+                  :key="colIdx"
+                  class="ka-masonry-col"
+                >
+                  <article
+                    v-for="img in col"
+                    :key="img.id"
+                    class="ka-art-card"
+                    :style="img.width && img.height && !isImgLoaded(img.url) ? { aspectRatio: `${img.width} / ${img.height}` } : undefined"
+                  >
+                    <div v-if="!isImgLoaded(img.url)" class="ka-img-shimmer" aria-hidden="true"></div>
+                    <img
+                      :src="img.url"
+                      :alt="img.name"
+                      loading="lazy"
+                      class="ka-progressive-img"
+                      :class="{ 'is-loaded': isImgLoaded(img.url) }"
+                      style="cursor: zoom-in"
+                      @load="markImgLoaded(img.url)"
+                      @error="markImgLoaded(img.url)"
+                      @click="openGalleryImage(img)"
+                    />
+                    <div class="ka-card-scrim" aria-hidden="true"></div>
+                    <div class="ka-hover-dock" @click.stop>
+                      <button type="button" class="ka-dock-btn" title="设为参考图继续精修" @click="sendAssetToImage(img)">
+                        <Icon icon="lucide:image-plus" width="13" height="13" />
+                        <span>参考图</span>
+                      </button>
+                      <button type="button" class="ka-dock-btn" title="以此图作为首帧生成视频" @click="sendAssetToVideo(img)">
+                        <Icon icon="lucide:clapperboard" width="13" height="13" />
+                        <span>转视频</span>
+                      </button>
+                      <span class="ka-dock-sep" aria-hidden="true"></span>
+                      <a :href="downloadHref(img.url)" :download="img.name" class="ka-dock-btn" title="下载原图">
+                        <Icon icon="lucide:download" width="13" height="13" />
+                        <span>下载</span>
+                      </a>
+                    </div>
+                  </article>
+                </div>
               </div>
 
               <div v-else class="ka-stage-placeholder">
@@ -1266,20 +1391,25 @@
           <div class="ka-stage-card">
             <header class="ka-stage-head">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-                <strong>{{ videoJob ? videoJob.model : '视频放映舞台' }}</strong>
+                <strong style="max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ videoJob ? deriveSmartJobTitle(videoJob.prompt, videoJob.name, 'video') : '视频放映舞台' }}
+                </strong>
+                <span v-if="videoJob" class="ka-pill">{{ videoJob.model }}</span>
                 <span class="ka-pill">{{ videoForm.resolution }} / {{ videoForm.aspect_ratio }} / {{ videoForm.seconds }}s</span>
                 <span v-if="videoJob?.status === 'completed'" class="ka-pill ok">已完成</span>
               </div>
 
               <div style="display: flex; align-items: center; gap: 8px">
-                <CustomSelect
-                  v-if="videoHistoryItems.length"
-                  :model-value="videoJob?.id || ''"
-                  :options="videoHistorySelectOptions"
-                  variant="compact"
-                  placeholder="近期样片"
-                  :min-menu-width="230"
-                  @update:model-value="onPickVideoHistory(String($event))"
+                <StageHistoryPopover
+                  :items="videoHistoryItems"
+                  :active-id="videoJob?.id || ''"
+                  media-type="video"
+                  wall-label="近期样片墙"
+                  panel-title="视频创作记录"
+                  @select="onPickVideoHistory"
+                  @refill="refillFromVideoHistory"
+                  @delete="deleteHistoryJobItem"
+                  @delete-many="deleteHistoryJobIds"
                 />
                 <a v-if="videoDownloadUrl" :href="videoDownloadUrl" download class="ka-btn sm primary">下载 MP4</a>
                 <button v-if="videoJob" type="button" class="ka-btn sm" @click="resetVideoCreation">新建</button>
@@ -1315,8 +1445,31 @@
                     <div v-else class="ka-shimmer-bar"></div>
                   </div>
                 </div>
-                <div v-else-if="videoJob?.error" style="color: var(--st-danger); font-size: 13px; padding: 20px; text-align: center">
-                  {{ videoJob.error }}
+                <div v-else-if="videoJob?.error" class="ka-stage-error-card is-compact">
+                  <button
+                    type="button"
+                    class="ka-slot-err-close"
+                    title="关闭报错提示"
+                    @click="videoJob = null"
+                  >
+                    <Icon icon="lucide:x" width="14" height="14" />
+                  </button>
+                  <div class="ka-stage-err-badge">
+                    <Icon icon="lucide:triangle-alert" width="17" height="17" />
+                  </div>
+                  <strong class="ka-stage-err-title">{{ parseFriendlyJobError(videoJob.error).title }}</strong>
+                  <p class="ka-stage-err-desc">{{ parseFriendlyJobError(videoJob.error).summary }}</p>
+                  <div class="ka-stage-err-actions">
+                    <button type="button" class="ka-btn sm primary" :disabled="videoSubmitting" @click="createVideoJob">
+                      <Icon icon="lucide:rotate-ccw" width="13" height="13" />
+                      <span>重新生成</span>
+                    </button>
+                    <button type="button" class="ka-btn sm danger" @click="deleteCurrentVideoJob">
+                      <Icon icon="lucide:trash-2" width="13" height="13" />
+                      <span>删除此条记录</span>
+                    </button>
+                    <button type="button" class="ka-btn sm" @click="videoJob = null">关闭</button>
+                  </div>
                 </div>
                 <div v-else style="display: grid; gap: 8px; place-items: center; color: var(--st-text-3); font-size: 12.5px">
                   <Icon icon="lucide:clapperboard" width="24" height="24" />
@@ -1392,24 +1545,35 @@
               </button>
             </div>
 
-            <div v-if="prompts.length" class="ka-masonry cols-4">
-              <article v-for="item in prompts" :key="item.id" class="ka-art-card" @click="openPromptDetail(item)">
-                <img
-                  v-if="preview(item)"
-                  :src="preview(item)"
-                  :alt="item.title"
-                  referrerpolicy="no-referrer"
-                  loading="lazy"
-                  @error="onPreviewError(item)"
-                />
-                <div v-else style="padding: 16px; font-size: 12px; color: var(--st-text-2); line-height: 1.55">
-                  {{ item.prompt.slice(0, 120) }}…
-                </div>
-                <div style="padding: 11px 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                  <strong style="font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ item.title }}</strong>
-                  <button type="button" class="ka-btn sm" style="height: 25px; padding: 0 10px; font-size: 11px" @click.stop="applyPromptToImage(item)">做同款</button>
-                </div>
-              </article>
+            <div v-if="prompts.length" class="ka-true-masonry">
+              <div
+                v-for="(col, colIdx) in balancedPromptColumns"
+                :key="colIdx"
+                class="ka-masonry-col"
+              >
+                <article v-for="item in col" :key="item.id" class="ka-art-card" @click="openPromptDetail(item)">
+                  <template v-if="preview(item)">
+                    <div v-if="!isImgLoaded(preview(item))" class="ka-img-shimmer is-prompt-thumb" aria-hidden="true"></div>
+                    <img
+                      :src="preview(item)"
+                      :alt="item.title"
+                      referrerpolicy="no-referrer"
+                      loading="lazy"
+                      class="ka-progressive-img"
+                      :class="{ 'is-loaded': isImgLoaded(preview(item)) }"
+                      @load="markImgLoaded(preview(item))"
+                      @error="onPreviewError(item); markImgLoaded(preview(item))"
+                    />
+                  </template>
+                  <div v-else style="padding: 16px; font-size: 12px; color: var(--st-text-2); line-height: 1.55">
+                    {{ item.prompt.slice(0, 120) }}…
+                  </div>
+                  <div style="padding: 11px 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                    <strong style="font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ item.title }}</strong>
+                    <button type="button" class="ka-btn sm" style="height: 25px; padding: 0 10px; font-size: 11px" @click.stop="applyPromptToImage(item)">做同款</button>
+                  </div>
+                </article>
+              </div>
             </div>
 
             <div ref="loadSentinel" style="text-align: center; padding: 18px 0; font-size: 12px; color: var(--st-text-3)">
@@ -1820,6 +1984,7 @@ import AgentInspector, { type InspectorEntry } from './components/AgentInspector
 import CustomSelect, { type SelectOption } from './components/CustomSelect.vue'
 import SegmentedTabs, { type TabOption } from './components/SegmentedTabs.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import StageHistoryPopover, { type HistoryRecordItem } from './components/StageHistoryPopover.vue'
 import {
   getCatalogModel,
   imageModelProtocol,
@@ -1844,7 +2009,7 @@ import {
   type ImageRatio,
   type ImageResolution,
 } from './imageSizes'
-import { createStudioRuntime, type RuntimeMode, type StudioRuntime } from './studioRuntime'
+import { createStudioRuntime, deriveSmartJobTitle, type RuntimeMode, type StudioRuntime } from './studioRuntime'
 import { renderMarkdownHtml, renderPromptPreviewHtml } from './markdown'
 import { compareVersions, fetchLatestStudioVersion } from './updateChecker'
 
@@ -1870,8 +2035,14 @@ type JobSummary = {
   created_at: string
   updated_at?: string
   model: string
+  prompt?: string
   count: number
   concurrency: number
+  succeeded?: number
+  failed?: number
+  thumbnail_url?: string
+  video_url?: string
+  error?: string
 }
 
 type GalleryItem = {
@@ -2362,23 +2533,250 @@ const promptCategoryOptions = computed<SelectOption[]>(() => [
   ...categories.value.map((c) => ({ value: c, label: c })),
 ])
 
-const imageHistorySelectOptions = computed<SelectOption[]>(() => [
-  { value: '', label: '近期作品墙' },
-  ...imageHistoryItems.value.map((h) => ({
-    value: h.id,
-    label: historyItemTitle(h),
-    badge: h.model,
-  })),
-])
+// Progressive Image Loading & Balanced Horizontal Masonry + Batch Slot Engine
+const windowWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1440)
+function onWindowResize() {
+  windowWidth.value = window.innerWidth
+}
+const loadedImgUrls = reactive(new Set<string>())
+function isImgLoaded(url?: string): boolean {
+  return !url || loadedImgUrls.has(url)
+}
+function markImgLoaded(url?: string) {
+  if (url) loadedImgUrls.add(url)
+}
 
-const videoHistorySelectOptions = computed<SelectOption[]>(() => [
-  { value: '', label: '近期样片墙' },
-  ...videoHistoryItems.value.map((h) => ({
-    value: h.id,
-    label: historyItemTitle(h),
-    badge: h.model,
-  })),
-])
+const dismissedFailureStorageKey = 'klong-studio-dismissed-failures-v1'
+const dismissedFailureKeys = reactive(new Set<string>((() => {
+  try {
+    const arr = JSON.parse(window.sessionStorage.getItem(dismissedFailureStorageKey) || '[]')
+    return Array.isArray(arr) ? arr.map(String) : []
+  } catch {
+    return []
+  }
+})()))
+function persistDismissedFailures() {
+  try {
+    window.sessionStorage.setItem(dismissedFailureStorageKey, JSON.stringify([...dismissedFailureKeys].slice(-200)))
+  } catch {}
+}
+
+type ParsedFriendlyError = {
+  title: string
+  summary: string
+  hasExtraRaw: boolean
+}
+
+function parseFriendlyJobError(rawInput: unknown): ParsedFriendlyError {
+  const raw = String(rawInput || '').trim()
+  if (!raw) {
+    return { title: '生成未完成', summary: '上游未返回有效结果，可点击重试或移除此卡片。', hasExtraRaw: false }
+  }
+  const stripped = raw
+    .replace(/^Image\s+\d+\s+failed(?:\s+after\s+\d+\s+attempts)?:\s*/i, '')
+    .trim()
+
+  const assistantIdx = stripped.toLowerCase().indexOf('assistant text:')
+  if (assistantIdx >= 0 || stripped.toLowerCase().includes('did not return a final image')) {
+    const noteRaw = assistantIdx >= 0 ? stripped.slice(assistantIdx + 'assistant text:'.length) : stripped
+    const cleanNote = noteRaw
+      .replace(/upstream did not return a final image;?/gi, '')
+      .replace(/\*\*/g, '')
+      .replace(/`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return {
+      title: '模型仅返回了文本说明，未输出图像',
+      summary: cleanNote
+        ? (cleanNote.length > 110 ? `${cleanNote.slice(0, 108)}…` : cleanNote)
+        : '该模型当前将请求按文本对话回复，建议调整提示词为直接画面描述或重试一张。',
+      hasExtraRaw: raw.length > 130,
+    }
+  }
+  const low = stripped.toLowerCase()
+  if (low.includes('remote end closed') || low.includes('connection') || low.includes('timed out') || low.includes('timeout') || low.includes('aborted')) {
+    return {
+      title: '网络连接中断或生成超时',
+      summary: '长耗时渲染途中代理或上游连接断开，点击「补画此张」即可单独重跑。',
+      hasExtraRaw: true,
+    }
+  }
+  if (low.includes('429') || low.includes('rate limit') || low.includes('too many requests')) {
+    return {
+      title: '当前通道并发繁忙 (429)',
+      summary: '上游节点瞬时请求较多，稍候片刻点击重试即可恢复。',
+      hasExtraRaw: raw.length > 80,
+    }
+  }
+  if (low.includes('401') || low.includes('403') || low.includes('quota') || low.includes('余额') || low.includes('令牌')) {
+    return {
+      title: '密钥权限受限或额度不足',
+      summary: stripped.slice(0, 110),
+      hasExtraRaw: stripped.length > 110,
+    }
+  }
+  if (low.includes('safety') || low.includes('moderation') || low.includes('policy') || low.includes('content_filter') || stripped.includes('敏感') || stripped.includes('拦截')) {
+    return {
+      title: '触发内容安全策略拦截',
+      summary: '提示词或参考图触发了上游安全审核，建议微调描述措辞后重试。',
+      hasExtraRaw: true,
+    }
+  }
+  const cleanMsg = stripped.replace(/\*\*/g, '').replace(/\s+/g, ' ').trim()
+  return {
+    title: '生成未完成',
+    summary: cleanMsg.length > 115 ? `${cleanMsg.slice(0, 112)}…` : cleanMsg,
+    hasExtraRaw: raw.length > 120,
+  }
+}
+
+const batchCardAspectCss = computed<string>(() => {
+  const j = job.value
+  const rawRatio = String(j?.aspect_ratio || form.aspect_ratio || '').trim()
+  if (/^\d+\s*:\s*\d+$/.test(rawRatio)) {
+    const [w, h] = rawRatio.split(':').map((n) => Number(n.trim()))
+    if (w > 0 && h > 0) return `${w} / ${h}`
+  }
+  const rawSize = String(j?.size || form.size || '').trim()
+  const m = rawSize.match(/^(\d+)\s*[xX×]\s*(\d+)$/)
+  if (m) {
+    const w = Number(m[1])
+    const h = Number(m[2])
+    if (w > 0 && h > 0) return `${w} / ${h}`
+  }
+  const firstImg = j?.result?.images?.[0]
+  if (firstImg?.width && firstImg?.height) return `${firstImg.width} / ${firstImg.height}`
+  return '1 / 1'
+})
+
+const stageBatchImageCount = computed<number>(() => (
+  Array.isArray(job.value?.result?.images) ? job.value.result.images.length : 0
+))
+
+const visibleBatchFailures = computed<Array<{ key: string; index: number; error: string }>>(() => {
+  const j = job.value
+  if (!j) return []
+  const rawFailures = Array.isArray(j.result?.failures) ? j.result.failures : []
+  const out: Array<{ key: string; index: number; error: string }> = []
+  if (rawFailures.length) {
+    rawFailures.forEach((f: any, idx: number) => {
+      const slotIdx = Number(f?.index) || (stageBatchImageCount.value + idx + 1)
+      const key = `${j.id}:${f?.batch_id || 'init'}:${slotIdx}:${idx}`
+      if (!dismissedFailureKeys.has(key)) {
+        out.push({ key, index: slotIdx, error: String(f?.error || j.error || '生成失败') })
+      }
+    })
+  } else if (j.error && !['queued', 'running'].includes(j.status) && stageBatchImageCount.value === 0) {
+    const key = `${j.id}:root:1:0`
+    if (!dismissedFailureKeys.has(key)) {
+      out.push({ key, index: 1, error: String(j.error) })
+    }
+  }
+  return out
+})
+
+type StageBatchSlot = {
+  key: string
+  kind: 'image' | 'loading' | 'error'
+  displayIndex: number
+  image?: Record<string, any>
+  failureKey?: string
+  parsedError?: ParsedFriendlyError
+}
+
+const stageBatchSlots = computed<StageBatchSlot[]>(() => {
+  const j = job.value
+  if (!j) return []
+  const imgs: Array<Record<string, any>> = Array.isArray(j.result?.images) ? j.result.images : []
+  const isRunning = ['queued', 'running'].includes(String(j.status))
+  const currentBatch = j.result?.current_batch
+  const pendingCount = isRunning
+    ? (currentBatch
+        ? Math.max(0, (Number(currentBatch.count) || 1) - (Number(currentBatch.succeeded) || 0) - (Number(currentBatch.failed) || 0))
+        : Math.max(0, (Number(j.count) || 1) - imgs.length - (Array.isArray(j.result?.failures) ? j.result.failures.length : 0)))
+    : 0
+
+  const slots: StageBatchSlot[] = []
+  imgs.forEach((img, idx) => {
+    slots.push({
+      key: `img-${img.id || img.index || idx}`,
+      kind: 'image',
+      displayIndex: slots.length + 1,
+      image: img,
+    })
+  })
+  visibleBatchFailures.value.forEach((fail) => {
+    slots.push({
+      key: `err-${fail.key}`,
+      kind: 'error',
+      displayIndex: slots.length + 1,
+      failureKey: fail.key,
+      parsedError: parseFriendlyJobError(fail.error),
+    })
+  })
+  for (let i = 0; i < pendingCount; i += 1) {
+    slots.push({
+      key: `load-${i}`,
+      kind: 'loading',
+      displayIndex: slots.length + 1,
+    })
+  }
+  return slots
+})
+
+const batchGridClass = computed(() => {
+  const n = stageBatchSlots.value.length
+  if (n <= 1) return 'cols-1'
+  if (n === 2) return 'cols-2'
+  if (n === 3) return 'cols-3'
+  if (n === 4) return 'cols-4'
+  return 'cols-multi'
+})
+
+function distributeBalancedColumns<T>(items: T[], colCount: number, estimateRatio: (item: T) => number): T[][] {
+  const safeCols = Math.max(1, colCount)
+  if (safeCols === 1) return [items]
+  const cols: T[][] = Array.from({ length: safeCols }, () => [])
+  const heights = new Array<number>(safeCols).fill(0)
+  for (const item of items) {
+    let minIdx = 0
+    for (let i = 1; i < safeCols; i += 1) {
+      if (heights[i] < heights[minIdx] - 0.02) minIdx = i
+    }
+    cols[minIdx].push(item)
+    heights[minIdx] += Math.max(0.45, Math.min(2.2, estimateRatio(item))) + 0.08
+  }
+  return cols
+}
+
+const boardColCount = computed(() => {
+  const w = windowWidth.value
+  if (w >= 1720) return 4
+  if (w >= 1120) return 3
+  if (w >= 640) return 2
+  return 1
+})
+
+const promptColCount = computed(() => {
+  const w = windowWidth.value
+  if (w >= 1840) return 5
+  if (w >= 1260) return 4
+  if (w >= 860) return 3
+  if (w >= 560) return 2
+  return 1
+})
+
+const balancedBoardColumns = computed(() => (
+  distributeBalancedColumns(boardImageAssets.value, boardColCount.value, (img) => (
+    (img.width && img.height && img.width > 0) ? (img.height / img.width) : 1
+  ))
+))
+
+const balancedPromptColumns = computed(() => (
+  distributeBalancedColumns(prompts.value, promptColCount.value, (it) => (
+    it.preview ? 1.15 : 0.65
+  ))
+))
 
 const galleryMediaTabOptions = computed<TabOption<'all' | 'image' | 'video'>[]>(() => [
   { value: 'all', label: `全部 (${storageStatus.image_count || 0})` },
@@ -4430,18 +4828,144 @@ async function pollJob(jobId: string, pollErrors = 0) {
   }
 }
 
+function dismissBatchFailure(failureKey: string) {
+  dismissedFailureKeys.add(failureKey)
+  persistDismissedFailures()
+  if (job.value && stageBatchImageCount.value === 0 && !['queued', 'running'].includes(job.value.status) && visibleBatchFailures.value.length === 0) {
+    job.value = null
+  }
+}
+
+function dismissAllCurrentJobErrors() {
+  for (const f of visibleBatchFailures.value) {
+    dismissedFailureKeys.add(f.key)
+  }
+  persistDismissedFailures()
+  if (stageBatchImageCount.value === 0) {
+    job.value = null
+  }
+}
+
+async function retryFailedBatchSlot(failureKey: string) {
+  const currentJob = job.value
+  if (!currentJob || submitting.value) return
+  dismissedFailureKeys.add(failureKey)
+  persistDismissedFailures()
+  try {
+    submitting.value = true
+    const qualities = modelQualityOptions(currentJob.model || form.model)
+    const created: Job = await api('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        continue_job_id: currentJob.id,
+        media_type: 'image',
+        connection_id: currentJob.connection_id || form.connection_id,
+        model: currentJob.model || form.model,
+        prompt: currentJob.prompt || form.prompt,
+        size: currentJob.size || form.size,
+        aspect_ratio: currentJob.aspect_ratio || form.aspect_ratio || '',
+        image_size: currentJob.image_size || form.image_size || '',
+        quality: (qualities.length && form.quality !== 'auto') ? form.quality : '',
+        count: 1,
+        concurrency: 1,
+        timeout: requestTimeout.value,
+        retries: networkRetries.value,
+      }),
+    })
+    job.value = created
+    startedAt.value = Date.now()
+    elapsed.value = 0
+    upsertJobHistory(created)
+    startPollingJob(created.id)
+  } catch (error: any) {
+    showToast('error', error.message)
+    submitting.value = false
+  }
+}
+
+async function deleteHistoryJobById(jobId: string, silent = false) {
+  try {
+    await api(`/api/jobs/${jobId}/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    jobHistory.value = jobHistory.value.filter((item) => item.id !== jobId)
+    if (job.value?.id === jobId) {
+      job.value = null
+      submitting.value = false
+    }
+    if (videoJob.value?.id === jobId) {
+      videoJob.value = null
+      videoSubmitting.value = false
+    }
+    if (!silent) showToast('success', '已移除该条创作记录')
+  } catch (error: any) {
+    if (!silent) showToast('error', error.message)
+  }
+}
+
+function deleteHistoryJobItem(item: HistoryRecordItem) {
+  void deleteHistoryJobById(item.id)
+}
+
+async function deleteHistoryJobIds(ids: string[]) {
+  if (!ids.length) return
+  for (const id of ids) {
+    await deleteHistoryJobById(id, true)
+  }
+  showToast('success', `已清理 ${ids.length} 条创作记录`)
+}
+
+function deleteCurrentImageJob() {
+  if (job.value?.id) void deleteHistoryJobById(job.value.id)
+}
+
+function deleteCurrentVideoJob() {
+  if (videoJob.value?.id) void deleteHistoryJobById(videoJob.value.id)
+}
+
+function refillFromImageHistory(item: HistoryRecordItem) {
+  if (item.prompt) form.prompt = item.prompt
+  if (item.model) {
+    form.model = item.model
+    normalizeModel()
+  }
+  mobileStudioPane.value = 'controls'
+  showToast('info', '已回填该记录的提示词与模型')
+}
+
+function refillFromVideoHistory(item: HistoryRecordItem) {
+  if (item.prompt) videoForm.prompt = item.prompt
+  if (item.model) {
+    videoForm.model = item.model
+    normalizeVideoModel()
+  }
+  mobileStudioPane.value = 'controls'
+  showToast('info', '已回填该视频记录的提示词与模型')
+}
+
 function summaryFromJob(value: Job): JobSummary {
   const mediaType = value.media_type || value.result?.media_type || (value.result?.videos?.length ? 'video' : 'image')
+  const firstImg = value.result?.images?.[0]
+  const firstVid = value.result?.videos?.[0]
   return {
     id: value.id,
     media_type: mediaType,
-    name: value.name || '未命名任务',
+    name: deriveSmartJobTitle(value.prompt, value.name, mediaType),
     status: value.status,
     created_at: value.created_at,
     updated_at: value.updated_at || value.completed_at || value.created_at,
     model: value.model,
+    prompt: String(value.prompt || '').slice(0, 140),
     count: Number(value.result?.requested ?? value.count) || 1,
     concurrency: Number(value.concurrency) || 1,
+    succeeded: Number(value.result?.succeeded ?? value.result?.images?.length ?? 0),
+    failed: Number(value.result?.failed ?? value.result?.failures?.length ?? 0),
+    thumbnail_url: firstImg?.url || '',
+    video_url: firstVid?.url || '',
+    error: String(value.error || '').slice(0, 240),
   }
 }
 
@@ -4751,9 +5275,7 @@ function browseSource(id: string) {
   filters.source = id
 }
 function historyItemTitle(item: JobSummary) {
-  const name = String(item.name || '').trim()
-  if (!name || /^历史任务\s+[a-f0-9]+$/i.test(name)) return `${item.count} 张批次`
-  return name
+  return deriveSmartJobTitle(item.prompt, item.name, item.media_type || 'image')
 }
 function statusLabel(value: string) {
   return ({ queued: '排队', running: '生成中', completed: '已完成', failed: '失败' } as Record<string, string>)[value] || value
@@ -4865,6 +5387,7 @@ function bindObserver() {
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('paste', onPasteImages)
+  window.addEventListener('resize', onWindowResize, { passive: true })
   await getRuntime()
   await Promise.all([loadSettings(), loadStorage(), loadCatalog()])
   await Promise.all([loadJobHistory(true), loadAgentSessions(), loadBoardAssets()])
@@ -4895,6 +5418,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('paste', onPasteImages)
+  window.removeEventListener('resize', onWindowResize)
   observer?.disconnect()
   if (agentPollTimer) clearTimeout(agentPollTimer)
   clearInputImages()

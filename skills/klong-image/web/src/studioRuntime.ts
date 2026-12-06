@@ -133,6 +133,22 @@ function randomId() {
   return crypto.randomUUID().replaceAll('-', '')
 }
 
+export function deriveSmartJobTitle(prompt: unknown, customFilename: unknown = '', mediaType: 'image' | 'video' = 'image'): string {
+  const rawName = String(customFilename || '').trim()
+  const generic = new Set(['generated', 'video', 'image', 'output', '创作任务', '视频任务', '未命名任务'])
+  if (rawName && !generic.has(rawName.toLowerCase()) && !/^(创作任务|视频任务|历史任务)\s+[A-Za-z0-9_-]+$/i.test(rawName)) {
+    return rawName.slice(0, 48)
+  }
+  let txt = String(prompt || '').trim()
+  txt = txt.replace(/(<Picture\s*\d+>|@图\d+|\*\*|`)/gi, ' ')
+  txt = txt.replace(/^(请帮我|帮我|请|麻烦)?(生成|画|制作|创作|渲染|做)(一张|一幅|一个|一段|一组|只|个)?/u, '').trim()
+  const firstClause = txt.split(/[\r\n，,。！？!?;；:：—|]+/)[0]?.replace(/\s+/g, ' ').trim() || ''
+  if (firstClause) {
+    return firstClause.length > 19 ? `${firstClause.slice(0, 18)}…` : firstClause
+  }
+  return mediaType === 'video' ? '首帧生视频' : '参考图创作'
+}
+
 function plainRecord(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -1493,6 +1509,7 @@ class BrowserRuntime implements StudioRuntime {
       duration_seconds: result.duration_seconds || 0,
       thumbnail_url: image?.url || '',
       video_url: video?.url || '',
+      error: String(job.error || '').slice(0, 240),
     }
   }
 
@@ -1588,7 +1605,9 @@ class BrowserRuntime implements StudioRuntime {
       id: continueJobId || randomId().slice(0, 16),
       media_type: 'image',
       batch_id: batch.id,
-      name: String(previousJob?.name || payload.filename || '').trim() || '创作任务',
+      name: previousJob
+        ? deriveSmartJobTitle(prompt, previousJob.name, 'image')
+        : deriveSmartJobTitle(prompt, payload.filename, 'image'),
       status: 'queued',
       created_at: previousJob?.created_at || createdAt,
       updated_at: createdAt,
@@ -1635,7 +1654,7 @@ class BrowserRuntime implements StudioRuntime {
     const job: Record<string, any> = {
       id: randomId().slice(0, 16),
       media_type: 'video',
-      name: String(payload.filename || '').trim() || '视频任务',
+      name: deriveSmartJobTitle(prompt, payload.filename, 'video'),
       status: 'queued',
       created_at: createdAt,
       updated_at: createdAt,

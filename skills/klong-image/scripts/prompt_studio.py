@@ -2052,6 +2052,21 @@ class Gallery:
         return True
 
 
+def derive_smart_job_title(prompt: object, custom_filename: object = "", media_type: str = "image") -> str:
+    raw_name = clean(custom_filename)
+    generic_names = {"generated", "video", "image", "output", "创作任务", "视频任务", "未命名任务"}
+    if raw_name and raw_name.lower() not in generic_names and not re.match(r"^(创作任务|视频任务|历史任务)\s+[A-Za-z0-9_-]+$", raw_name):
+        return raw_name[:48]
+    txt = str(prompt or "").strip()
+    txt = re.sub(r"(<Picture\s*\d+>|@图\d+|\*\*|`)", " ", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"^(请帮我|帮我|请|麻烦)?(生成|画|制作|创作|渲染|做)(一张|一幅|一个|一段|一组|只|个)?", "", txt).strip()
+    first_clause = re.split(r"[\r\n，,。！？!?;；:：—|]+", txt)[0].strip()
+    first_clause = re.sub(r"\s+", " ", first_clause)
+    if first_clause:
+        return (first_clause[:18] + "…") if len(first_clause) > 19 else first_clause
+    return "首帧生视频" if media_type == "video" else "参考图创作"
+
+
 class Jobs:
     def __init__(self, gallery: Gallery, settings: Settings) -> None:
         self.gallery = gallery
@@ -2193,7 +2208,7 @@ class Jobs:
         job = {
             "id": job_id,
             "media_type": "video",
-            "name": clean(payload.get("filename")) or f"视频任务 {job_id[:6]}",
+            "name": derive_smart_job_title(prompt, payload.get("filename"), "video"),
             "status": "queued",
             "created_at": created_at,
             "updated_at": created_at,
@@ -2448,7 +2463,11 @@ class Jobs:
             "id": job_id,
             "media_type": "image",
             "batch_id": batch_id,
-            "name": clean(previous_job.get("name")) if previous_job else clean(payload.get("filename")) or f"创作任务 {job_id[:6]}",
+            "name": (
+                derive_smart_job_title(prompt, previous_job.get("name"), "image")
+                if previous_job
+                else derive_smart_job_title(prompt, payload.get("filename"), "image")
+            ),
             "status": "queued",
             "created_at": previous_job.get("created_at") if previous_job else created_at,
             "updated_at": created_at,
@@ -2729,6 +2748,7 @@ class Jobs:
             "duration_seconds": result.get("duration_seconds", 0),
             "thumbnail_url": thumbnail_url,
             "video_url": video_url,
+            "error": clean(job.get("error"))[:240],
         }
 
     def history(self, limit: int = 50, media_type: str = "all") -> dict[str, Any]:
