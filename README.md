@@ -60,7 +60,7 @@
 
 ## 部署图绘账号版
 
-克隆本 fork，复制 `.env.example` 为 `.env`，填写管理员初始密码和浏览器访问源，再运行 `docker compose up -d --build`。首次登录后，打开「账户 → 平台供应商」配置地址、密钥和模型。原有成员的 bcrypt 密码哈希可通过迁移命令导入。[部署、验证与迁移](docs/platform.md)
+克隆本 fork，复制 `.env.example` 为 `.env`，填写管理员初始密码和浏览器访问源，再运行 `docker compose up -d --build`。首次登录后，打开「管理后台 → 供应商管理」配置地址、密钥和模型。原有成员的 bcrypt 密码哈希可通过迁移命令导入。[部署、验证与迁移](docs/platform.md)
 
 ## 作为 Agent Skill 挂载给 AI 助手
 

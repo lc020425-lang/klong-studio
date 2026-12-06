@@ -55,7 +55,7 @@
 
       <!-- Right Utilities -->
       <div class="ka-nav-right">
-        <button v-if="account" type="button" class="ka-btn sm" aria-label="账户设置" @click="$emit('open-account')">账户</button>
+        <button v-if="account" type="button" class="ka-btn sm" :aria-label="account.admin ? '管理后台' : '账户设置'" @click="$emit('open-account')">{{ account.admin ? '管理后台' : '账户' }}</button>
         <button
           v-if="activeView === 'agent' && inspectorEntries.length"
           type="button"
@@ -2022,7 +2022,7 @@ import packageInfo from '../package.json'
 import AgentInspector, { type InspectorEntry } from './components/AgentInspector.vue'
 import CustomSelect, { type SelectOption } from './components/CustomSelect.vue'
 import SegmentedTabs, { type TabOption } from './components/SegmentedTabs.vue'
-import { account, accountStorageKey, platformId } from './platform'
+import { account, accountStorageKey, isPlatformId } from './platform'
 defineEmits<{ (e: 'open-account'): void }>()
 import SettingsModal from './components/SettingsModal.vue'
 import StageHistoryPopover, { type HistoryRecordItem } from './components/StageHistoryPopover.vue'
@@ -2971,7 +2971,7 @@ function buildGroupedModelOptions(kind: 'image' | 'video' | 'chat'): SelectOptio
     let models: string[] = []
     if (kind === 'image') {
       models = (conn.models || []).filter((m) => (
-        Boolean(m) && (conn.id === platformId || !(String(m).toLowerCase().startsWith('gpt-') && !String(m).toLowerCase().startsWith('gpt-image-')))
+        Boolean(m) && (isPlatformId(conn.id) || !(String(m).toLowerCase().startsWith('gpt-') && !String(m).toLowerCase().startsWith('gpt-image-')))
       ))
     } else if (kind === 'video') {
       models = (conn.video_models || []).filter(Boolean)
@@ -3858,6 +3858,11 @@ function syncSelectedModels() {
     agentModel.value = ''
   }
 }
+
+async function refreshPlatformConnections() {
+  applySettings(await api('/api/platform/connections/refresh', { method: 'POST' }))
+}
+defineExpose({ refreshPlatformConnections })
 
 async function loadSettings() {
   try {

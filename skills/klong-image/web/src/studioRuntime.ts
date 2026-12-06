@@ -1,4 +1,4 @@
-import { account, accountStorageKey, connectionFetch, platformBase, platformId } from './platform'
+import { account, accountStorageKey, connectionFetch, isPlatformBase, isPlatformId, sourceBase, sourceId } from './platform'
 import { DEFAULT_BASE_URL, apiUrl, cleanBaseUrl, fetchModelList, responseError } from './providerModels'
 import { openDB, type IDBPDatabase } from 'idb'
 import JSZip from 'jszip'
@@ -794,21 +794,35 @@ class BrowserRuntime implements StudioRuntime {
         if (!database.objectStoreNames.contains('agent_sessions')) database.createObjectStore('agent_sessions', { keyPath: 'id' })
       },
     })
-    if (account) {
-      const { models, configured } = account.provider
-      const chatModels = models.chat.filter(id => !isEmbeddingModel(id))
-      const record: StoredConnection = {
-        id: platformId, name: '平台提供', base_url: platformBase, default_model: models.image[0] || '',
-        models: models.image, video_models: models.video, chat_models: chatModels,
-        all_models: [...models.image, ...models.video, ...chatModels],
-        created_at: '', models_synced_at: configured ? nowIso() : '', key_hint: '',
-      }
-      await this.db.put('connections', record)
-    }
+    await this.syncPlatformConnections()
     await this.failInterruptedJobs()
     void navigator.storage?.persist?.().catch(() => false)
     await this.catalogSnapshot(false).catch(() => null)
     return this
+  }
+
+  private async syncPlatformConnections() {
+    if (account) {
+      const legacy = account.provider
+      const sources = legacy.sources ?? (legacy.configured ? [{ id: 1, name: '平台提供', models: legacy.models }] : [])
+      const tx = this.db.transaction('connections', 'readwrite')
+      const live = new Set(sources.map(s => sourceId(s.id)))
+      for (const id of await tx.store.getAllKeys()) {
+        if (isPlatformId(id) && !live.has(String(id))) await tx.store.delete(id)
+      }
+      for (const source of sources) {
+        const models = source.models
+        const chatModels = models.chat.filter(id => !isEmbeddingModel(id))
+        const record: StoredConnection = {
+          id: sourceId(source.id), name: source.name, base_url: sourceBase(source.id), default_model: models.image[0] || '',
+          models: models.image, video_models: models.video, chat_models: chatModels,
+          all_models: [...models.image, ...models.video, ...chatModels],
+          created_at: '', models_synced_at: nowIso(), key_hint: '',
+        }
+        await tx.store.put(record)
+      }
+      await tx.done
+    }
   }
 
   dispose() {
@@ -839,6 +853,10 @@ class BrowserRuntime implements StudioRuntime {
     }
     if (method === 'GET' && url.pathname === '/api/catalog') return this.catalogSnapshot(false)
     if (method === 'POST' && url.pathname === '/api/catalog/sync') return this.catalogSnapshot(true)
+    if (method === 'POST' && url.pathname === '/api/platform/connections/refresh') {
+      await this.syncPlatformConnections()
+      return this.settingsSnapshot()
+    }
     if (method === 'GET' && url.pathname === '/api/settings') return this.settingsSnapshot()
     if (method === 'POST' && url.pathname === '/api/settings/keyring') return this.setKeyringOptions(payload)
     if (method === 'GET' && url.pathname === '/api/storage') return this.storageSnapshot()
@@ -879,7 +897,7 @@ class BrowserRuntime implements StudioRuntime {
   private async catalogSnapshot(force = false) {
     const snap = await this.settingsSnapshot()
     const baseUrl = cleanBaseUrl(snap.base_url || DEFAULT_BASE_URL)
-    if (baseUrl === platformBase) {
+    if (isPlatformBase(baseUrl)) {
       return { base_url: baseUrl, fetched_at: Date.now(), models: [], groups: {}, video_specs: BUILTIN_VIDEO_SPECS }
     }
     if (this.catalogCache && !force && this.catalogCache.base_url === baseUrl && Date.now() - this.catalogCache.fetched_at < 3600_000) {
@@ -1004,8 +1022,8 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private connectionPublic(connection: StoredConnection) {
-    const managed = Boolean(account && connection.id === platformId)
-    const configured = managed ? Boolean(account?.provider.configured) : Boolean(connection.key_cipher && connection.key_iv)
+    const managed = Boolean(account && isPlatformId(connection.id))
+    const configured = managed || Boolean(connection.key_cipher && connection.key_iv)
     return {
       id: connection.id,
       name: connection.name,
@@ -1126,7 +1144,7 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async saveConnection(connectionId: string, payload: Record<string, any>) {
-    if (account && connectionId === platformId) throw new Error('平台连接由管理员配置')
+    if (account && isPlatformId(connectionId)) throw new Error('平台连接由管理员配置')
     const current = connectionId ? await this.db.get('connections', connectionId) as StoredConnection | undefined : undefined
     const name = String(payload.name || current?.name || '').trim()
     if (!name || name.length > 60) throw new Error('连接名称不能为空且不能超过 60 个字符')
@@ -1174,7 +1192,7 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async deleteConnection(connectionId: string) {
-    if (account && connectionId === platformId) throw new Error('平台连接由管理员配置')
+    if (account && isPlatformId(connectionId)) throw new Error('平台连接由管理员配置')
     await this.db.delete('connections', connectionId)
     const activeId = await this.db.get('settings', 'active-connection-id')
     if (activeId === connectionId) await this.db.delete('settings', 'active-connection-id')
@@ -1187,6 +1205,7 @@ class BrowserRuntime implements StudioRuntime {
     const autoRoute = savedAutoRoute === undefined ? true : Boolean(savedAutoRoute)
     const requestedId = String(connectionId || await this.db.get('settings', 'active-connection-id') || '')
     let connection = stored.find((item) => item.id === requestedId)
+    if (!connection && isPlatformId(requestedId)) throw new Error('此供应商已停用或移除，请重新选择模型')
     const lowerTarget = targetModel.trim().toLocaleLowerCase()
     const hasModel = (c: StoredConnection) => {
       const list = [...(c.all_models || []), ...(c.models || []), ...(c.video_models || []), ...(c.chat_models || [])]
@@ -1201,9 +1220,8 @@ class BrowserRuntime implements StudioRuntime {
     }
     if (!connection) connection = stored.find((c) => Boolean(c.key_cipher && c.key_iv))
     if (!connection) throw new Error('请先配置一个有效连接')
-    if (connection.id === platformId) {
+    if (isPlatformId(connection.id)) {
       if (!account || account.id !== this.ownerId) throw new Error('登录账号已变更')
-      if (!account.provider.configured) throw new Error('管理员尚未配置平台供应商')
       return { connection, apiKey: '' }
     }
     const apiKey = await this.decryptKey(connection)
@@ -1564,7 +1582,7 @@ class BrowserRuntime implements StudioRuntime {
   private async createJob(payload: Record<string, any>): Promise<Record<string, any>> {
     const requestedKind = String(payload.media_type || '').toLowerCase()
     const model = String(payload.model || (requestedKind === 'video' ? 'seedance2.5' : DEFAULT_MODEL)).trim()
-    const explicitPlatformImage = requestedKind === 'image' && payload.connection_id === platformId
+    const explicitPlatformImage = requestedKind === 'image' && isPlatformId(payload.connection_id)
     const isVideo = requestedKind === 'video' || (!explicitPlatformImage && classifyModelKind(model) === 'video')
     if (isVideo) return this.createVideoJob(payload, model)
 
@@ -1577,7 +1595,7 @@ class BrowserRuntime implements StudioRuntime {
     }
     const { connection } = await this.resolveConnection(payload.connection_id, model)
     const m2a = payload.protocol === 'm2a' || Boolean(connection.m2a_protocol)
-    const platformImage = connection.id === platformId && connection.models.includes(model)
+    const platformImage = isPlatformId(connection.id) && connection.models.includes(model)
     const modelProtocol = m2a ? 'm2a' : imageModelProtocol(model) ?? (platformImage ? 'openai' : null)
     if (!modelProtocol) throw new Error(`${model} 不是可识别的图片模型`)
     const quality = String(payload.quality || '')
@@ -1979,7 +1997,7 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async generateWithRetry(job: Record<string, any>, payload: Record<string, any>, index: number) {
-    const maxRetries = job.connection_id === platformId ? 0 : Math.max(0, Math.min(3, Number(payload.retries ?? 0)))
+    const maxRetries = isPlatformId(job.connection_id) ? 0 : Math.max(0, Math.min(3, Number(payload.retries ?? 0)))
     let lastErr: any = null
     for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
       try {
@@ -2019,7 +2037,7 @@ class BrowserRuntime implements StudioRuntime {
         const generationConfig: Record<string, any> = {}
         if (delivery === 'url') generationConfig.responseModalities = ['TEXT']
         else if (delivery === 'b64') generationConfig.responseModalities = ['IMAGE']
-        else if (connection.id === platformId) generationConfig.responseModalities = ['TEXT', 'IMAGE']
+        else if (isPlatformId(connection.id)) generationConfig.responseModalities = ['TEXT', 'IMAGE']
         if (Object.keys(imageConfig).length) generationConfig.imageConfig = imageConfig
         const headers: Record<string, string> = { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' }
         if (!connection.base_url.toLowerCase().includes('googleapis.com')) headers.Authorization = `Bearer ${apiKey}`

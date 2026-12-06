@@ -6,30 +6,34 @@ import { fail } from './store.js'
 const modelPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/
 const taskPattern = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,179}$/
 const emptyModels = () => ({ image: [], chat: [], video: [] })
-export function providerInfo(db) {
-  const row = db.prepare('SELECT base,models FROM provider WHERE id=1').get()
-  return row ? { base: row.base, models: JSON.parse(row.models), configured: true }
+export function listProviders(db, activeOnly = false) {
+  const rows = db.prepare('SELECT id,name,enabled,base,models FROM provider' + (activeOnly ? ' WHERE enabled=1' : '') + ' ORDER BY id').all()
+  return rows.map(row => ({ id: row.id, name: row.name, enabled: Boolean(row.enabled), base: row.base, models: JSON.parse(row.models), configured: true }))
+}
+export function providerInfo(db, id = 1) {
+  const row = db.prepare('SELECT base,models,enabled FROM provider WHERE id=?').get(id)
+  return row ? { base: row.base, models: JSON.parse(row.models), configured: Boolean(row.enabled) }
     : { base: '', models: emptyModels(), configured: false }
 }
-function providerConnection(store, input) {
+function providerConnection(store, input, id) {
   let url
   try { url = new URL(input.base) } catch { fail(400, '请填写有效的供应商地址') }
   const local = ['localhost','127.0.0.1','[::1]'].includes(url.hostname)
   if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) ||
       url.search || url.hash || url.username || url.password) fail(400, '供应商地址需要 HTTPS，本机可用 HTTP')
   const base = url.href.replace(/\/+$/, '').replace(/\/v1$/, '')
-  const old = store.db.prepare('SELECT base,cipher FROM provider WHERE id=1').get()
+  const old = id == null ? null : store.db.prepare('SELECT base,cipher,name,enabled FROM provider WHERE id=?').get(id)
   const key = String(input.key || '').trim()
   if ((base !== old?.base && !key) || /[\r\n]/.test(key) || key.length > 4096) fail(400, '请为此供应商填写有效的新密钥')
-  return { base, key, savedCipher: old?.cipher }
+  return { base, key, old }
 }
 
-export async function fetchProviderModels(store, input) {
-  const { base, key, savedCipher } = providerConnection(store, input)
+export async function fetchProviderModels(store, input, id = 1) {
+  const { base, key, old } = providerConnection(store, input, id)
   let response
   try {
     response = await fetch(base + '/v1/models', {
-      headers: { Accept: 'application/json', Authorization: 'Bearer ' + (key || store.decrypt(savedCipher)) },
+      headers: { Accept: 'application/json', Authorization: 'Bearer ' + (key || store.decrypt(old.cipher)) },
       redirect: 'error', signal: AbortSignal.timeout(20_000)
     })
   } catch {
@@ -63,8 +67,12 @@ export async function fetchProviderModels(store, input) {
   return { models: [...models.values()], skipped }
 }
 
-export function saveProvider(store, input) {
-  const { base, key, savedCipher } = providerConnection(store, input)
+export function saveProvider(store, input, id = 1) {
+  const { base, key, old } = providerConnection(store, input, id)
+  const name = String(input.name ?? old?.name ?? '平台提供').trim()
+  if (!name || name.length > 60) fail(400, '供应商名称需要 1 至 60 个字符')
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') fail(400, '供应商状态无效')
+  const enabled = Number(input.enabled ?? old?.enabled ?? true)
   const models = emptyModels()
   for (const kind of Object.keys(models)) {
     const entries = input.models?.[kind]
@@ -72,8 +80,15 @@ export function saveProvider(store, input) {
     models[kind] = [...new Set(entries)]
   }
   if (!Object.values(models).flat().length) fail(400, '请至少开放一个模型')
-  store.db.prepare('INSERT OR REPLACE INTO provider(id,base,cipher,models) VALUES(1,?,?,?)')
-    .run(base, key ? store.encrypt(key) : savedCipher, JSON.stringify(models))
+  const cipher = key ? store.encrypt(key) : old.cipher
+  if (old) {
+    store.db.prepare('UPDATE provider SET name=?,enabled=?,base=?,cipher=?,models=? WHERE id=?')
+      .run(name,enabled,base,cipher,JSON.stringify(models),id)
+    return Number(id)
+  }
+  const result = store.db.prepare('INSERT INTO provider(id,name,enabled,base,cipher,models) VALUES(?,?,?,?,?,?)')
+    .run(id, name, enabled, base, cipher, JSON.stringify(models))
+  return Number(result.lastInsertRowid)
 }
 export const quotaDay = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
 export function usedToday(db, user) {
@@ -120,7 +135,7 @@ async function providerErrorMessage(response, key) {
 
 export function providerRouter(store) {
   const { db } = store
-  const router = express.Router()
+  const router = express.Router({ mergeParams: true })
   router.use(express.raw({ type: () => true, limit: '32mb', inflate: false }))
   router.use(async (req, res) => {
     const path = req.path
@@ -129,10 +144,11 @@ export function providerRouter(store) {
     const kind = path === '/v1/chat/completions' ? 'chat' : path === '/v1/videos' ? 'video'
       : ['/v1/images/generations','/v1/images/edits'].includes(path) || gemini ? 'image' : null
     if (req.url.includes('?') || !(req.method === 'POST' && kind || req.method === 'GET' && video)) fail(404, '接口不存在')
-    const row = db.prepare('SELECT * FROM provider WHERE id=1').get()
-    if (!row) fail(503, '管理员尚未配置平台供应商')
+    const row = db.prepare('SELECT * FROM provider WHERE id=? AND enabled=1').get(req.params.providerId ?? 1)
+    if (!row) fail(503, '此供应商已停用或移除，请刷新并重新选择模型')
+    const videoProvider = row.id + '|' + row.base
     if (video && (!taskPattern.test(video[1]) || !db.prepare('SELECT 1 FROM videos WHERE provider=? AND task=? AND user_id=?')
-      .get(row.base, video[1], req.user.id))) fail(404, '视频任务不存在')
+      .get(videoProvider, video[1], req.user.id))) fail(404, '视频任务不存在')
     const contentType = req.get('content-type') || ''
     const day = quotaDay()
     if (kind) {
@@ -182,8 +198,8 @@ export function providerRouter(store) {
       const id = data?.id || data?.task_id || data?.data?.id
       if (typeof id !== 'string' || !taskPattern.test(id)) fail(502, '供应商未返回有效的视频任务 ID')
       const owner = db.prepare('INSERT INTO videos(provider,task,user_id) VALUES(?,?,?) ON CONFLICT DO NOTHING')
-        .run(row.base, id, req.user.id)
-      if (!owner.changes && !db.prepare('SELECT 1 FROM videos WHERE provider=? AND task=? AND user_id=?').get(row.base,id,req.user.id)) fail(502,'视频任务 ID 冲突')
+        .run(videoProvider, id, req.user.id)
+      if (!owner.changes && !db.prepare('SELECT 1 FROM videos WHERE provider=? AND task=? AND user_id=?').get(videoProvider,id,req.user.id)) fail(502,'视频任务 ID 冲突')
       return res.status(upstream.status).json(data)
     }
     const mime = (upstream.headers.get('content-type') || '').split(';')[0].toLowerCase()

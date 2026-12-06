@@ -2,12 +2,13 @@ import express from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { rateLimit } from 'express-rate-limit'
 import bcrypt from 'bcryptjs'
-import { digest, fail, normalizeName, validQuota } from './store.js'
-import { fetchProviderModels, providerInfo, providerRouter, saveProvider, usedToday } from './provider.js'
+import { digest, fail, normalizeName, transaction, validQuota } from './store.js'
+import { fetchProviderModels, listProviders, providerInfo, providerRouter, quotaDay, saveProvider, usedToday } from './provider.js'
 
 const ttl = 7 * 24 * 3600_000
 const dummyHash = bcrypt.hashSync(randomBytes(24).toString('hex'), 12)
 const cookieName = 'studio_session'
+const validPassword = password => typeof password === 'string' && password.length >= 8 && Buffer.byteLength(password) <= 72
 
 export function createApp(store, { publicOrigin, assets }) {
   const { db } = store
@@ -17,8 +18,9 @@ export function createApp(store, { publicOrigin, assets }) {
   const cookie = { httpOnly: true, secure: !origin || origin.startsWith('https:'), sameSite: 'strict', path: '/' }
   const publicUser = user => {
     const { configured, models } = providerInfo(db)
+    const sources = listProviders(db, true).map(({ id,name,models }) => ({ id,name,models }))
     return { id: user.id, username: user.username, admin: Boolean(user.admin), dailyLimit: user.daily_limit,
-      used: usedToday(db, user), provider: { configured, models } }
+      used: usedToday(db, user), provider: { configured, models, sources } }
   }
   app.use('/api/platform', (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -45,6 +47,7 @@ export function createApp(store, { publicOrigin, assets }) {
     try {
       // Only the fingerprint is needed for attribution. The internal key has no public authentication endpoint.
       db.prepare('UPDATE users SET platform_hash=? WHERE id=? AND platform_hash IS NULL').run(digest(randomBytes(32)), user.id)
+      db.prepare('UPDATE users SET last_login=? WHERE id=?').run(Date.now(), user.id)
       db.prepare('DELETE FROM sessions WHERE expires<=? OR hash=?').run(Date.now(), req.sessionHash || '')
       db.prepare('INSERT INTO sessions(hash,user_id,expires) VALUES(?,?,?)').run(digest(token),user.id,Date.now()+ttl)
       db.exec('COMMIT')
@@ -69,10 +72,40 @@ export function createApp(store, { publicOrigin, assets }) {
     res.clearCookie(cookieName,cookie).sendStatus(204)
   })
   app.use('/api/platform/provider', providerRouter(store))
+  app.use('/api/platform/providers/:providerId', providerRouter(store))
   app.use('/api/platform/admin', (req,res,next) => {
     if (!req.user.admin) fail(403, '需要管理员权限')
     next()
   }, json)
+  app.get('/api/platform/admin/providers', (_req,res) => res.json(listProviders(db)))
+  app.post('/api/platform/admin/providers', (req,res) => {
+    res.status(201).json({ id: saveProvider(store, req.body, null) })
+  })
+  app.post('/api/platform/admin/providers/discover', async (req,res) => {
+    res.json(await fetchProviderModels(store, req.body || {}, null))
+  })
+  app.param('providerAdminId', (_req,_res,next,id) => {
+    if (!db.prepare('SELECT 1 FROM provider WHERE id=?').get(id)) fail(404, '供应商不存在')
+    next()
+  })
+  app.post('/api/platform/admin/providers/:providerAdminId/discover', async (req,res) => {
+    res.json(await fetchProviderModels(store, req.body || {}, req.params.providerAdminId))
+  })
+  app.put('/api/platform/admin/providers/:providerAdminId', (req,res) => {
+    res.json({ id: saveProvider(store, req.body, req.params.providerAdminId) })
+  })
+  app.patch('/api/platform/admin/providers/:providerAdminId', (req,res) => {
+    if (typeof req.body.enabled !== 'boolean') fail(400, '供应商状态无效')
+    db.prepare('UPDATE provider SET enabled=? WHERE id=?').run(Number(req.body.enabled),req.params.providerAdminId)
+    res.sendStatus(204)
+  })
+  app.delete('/api/platform/admin/providers/:providerAdminId', (req,res) => {
+    transaction(db, () => {
+      db.prepare("DELETE FROM videos WHERE provider LIKE ?").run(Number(req.params.providerAdminId) + '|%')
+      db.prepare('DELETE FROM provider WHERE id=?').run(req.params.providerAdminId)
+    })
+    res.sendStatus(204)
+  })
   app.get('/api/platform/admin/provider', (req,res) => res.json(providerInfo(db)))
   app.post('/api/platform/admin/provider/models', async (req,res) => {
     res.json(await fetchProviderModels(store, req.body || {}))
@@ -82,13 +115,16 @@ export function createApp(store, { publicOrigin, assets }) {
     res.json(providerInfo(db))
   })
   app.get('/api/platform/admin/users', (req,res) => {
-    res.json(db.prepare('SELECT id,username,admin,enabled,daily_limit FROM users ORDER BY username').all())
+    res.json(db.prepare(`SELECT u.id,u.username,u.admin,u.enabled,u.daily_limit,u.last_login,
+      COALESCE(t.count,0) AS used, u.legacy_id IS NOT NULL AS imported
+      FROM users u LEFT JOIN usage t ON t.platform_hash=u.platform_hash AND t.day=?
+      ORDER BY u.admin DESC,u.username`).all(quotaDay()))
   })
   app.post('/api/platform/admin/users', async (req,res) => {
     const { password, dailyLimit } = req.body
     const username = normalizeName(req.body.username)
     if (!username || username.length > 64 || /[\s\x00-\x1f]/.test(username) || typeof password !== 'string' ||
-        password.length < 8 || Buffer.byteLength(password) > 72 || !validQuota(dailyLimit)) fail(400, '请检查账号、密码（至少 8 位、最多 72 字节）和每日额度')
+        !validPassword(password) || !validQuota(dailyLimit)) fail(400, '请检查账号、密码（至少 8 位、最多 72 字节）和每日额度')
     const hash = await bcrypt.hash(password, 12)
     const inserted = db.prepare('INSERT INTO users(id,username,password,daily_limit) VALUES(?,?,?,?) ON CONFLICT(username) DO NOTHING')
       .run(randomUUID(), username, hash, dailyLimit)
@@ -101,8 +137,33 @@ export function createApp(store, { publicOrigin, assets }) {
     const target = db.prepare('SELECT admin FROM users WHERE id=?').get(req.params.id)
     if (!target) fail(404, '账号不存在')
     if (target.admin && !enabled) fail(400, '管理员账号需要保持启用')
-    db.prepare('UPDATE users SET enabled=?,daily_limit=? WHERE id=?').run(Number(enabled),dailyLimit,req.params.id)
-    if (!enabled) db.prepare('DELETE FROM sessions WHERE user_id=?').run(req.params.id)
+    transaction(db, () => {
+      db.prepare('UPDATE users SET enabled=?,daily_limit=? WHERE id=?').run(Number(enabled),dailyLimit,req.params.id)
+      if (!enabled) db.prepare('DELETE FROM sessions WHERE user_id=?').run(req.params.id)
+    })
+    res.sendStatus(204)
+  })
+  app.post('/api/platform/admin/users/:id/password', async (req,res) => {
+    if (!validPassword(req.body.password)) fail(400, '新密码至少 8 位、最多 72 字节')
+    const password = await bcrypt.hash(req.body.password,12)
+    transaction(db, () => {
+      const changed = db.prepare('UPDATE users SET password=? WHERE id=? AND admin=0').run(password,req.params.id)
+      if (!changed.changes) fail(400, '只能重置现有普通成员的密码')
+      db.prepare('DELETE FROM sessions WHERE user_id=?').run(req.params.id)
+    })
+    res.sendStatus(204)
+  })
+  app.delete('/api/platform/admin/users/:id', (req,res) => {
+    const id = req.params.id
+    transaction(db, () => {
+      const target = db.prepare('SELECT admin,platform_hash FROM users WHERE id=?').get(id)
+      if (!target) fail(404, '成员不存在')
+      if (target.admin || id === req.user.id) fail(403, '管理员账号不能删除')
+      db.prepare('DELETE FROM sessions WHERE user_id=?').run(id)
+      db.prepare('DELETE FROM videos WHERE user_id=?').run(id)
+      db.prepare('DELETE FROM usage WHERE platform_hash=?').run(target.platform_hash)
+      db.prepare('DELETE FROM users WHERE id=?').run(id)
+    })
     res.sendStatus(204)
   })
   app.use('/api', (_req,res) => res.status(404).json({ error: '接口不存在' }))

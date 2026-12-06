@@ -39,9 +39,6 @@ export function openStore(dir) {
     CREATE TABLE IF NOT EXISTS sessions (
       hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS provider (
-      id INTEGER PRIMARY KEY CHECK(id=1), base TEXT NOT NULL, cipher TEXT NOT NULL, models TEXT NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS usage (
       platform_hash TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
       PRIMARY KEY(platform_hash, day)
@@ -51,6 +48,24 @@ export function openStore(dir) {
       PRIMARY KEY(provider, task)
     );
   `)
+  transaction(db, () => {
+    if (!db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'last_login')) {
+      db.exec('ALTER TABLE users ADD COLUMN last_login INTEGER')
+    }
+    const columns = db.prepare('PRAGMA table_info(provider)').all()
+    if (columns.some(c => c.name === 'name')) return
+    if (columns.length) db.exec('ALTER TABLE provider RENAME TO provider_legacy')
+    db.exec(`CREATE TABLE provider (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+      base TEXT NOT NULL, cipher TEXT NOT NULL, models TEXT NOT NULL
+    )`)
+    if (columns.length) {
+      db.exec(`INSERT INTO provider(id,name,base,cipher,models)
+        SELECT id,'平台提供',base,cipher,models FROM provider_legacy;
+        UPDATE videos SET provider='1|' || provider;
+        DROP TABLE provider_legacy;`)
+    }
+  })
   function encrypt(value) {
     const iv = randomBytes(12)
     const cipher = createCipheriv('aes-256-gcm', secret, iv)
@@ -64,6 +79,18 @@ export function openStore(dir) {
     return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8')
   }
   return { db, encrypt, decrypt }
+}
+
+export function transaction(db, action) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = action()
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
 }
 
 export async function bootstrapAdmin(db, username, password) {

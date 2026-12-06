@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { classifyModelKind, isEmbeddingModel, type ModelKind } from '../imageModels'
-import { accountRequest, type PlatformModels } from '../platform'
+import { accountRequest, type PlatformModels, type ProviderSettings } from '../platform'
 import { fetchModelList } from '../providerModels'
 
 type Choice = { row: string; id: string; kind: ModelKind; enabled: boolean; missing?: boolean }
 type DiscoveredModel = { id: string; kind: ModelKind | 'embedding' | null }
 const kinds = ['image', 'video', 'chat'] as const
 const labels = { image: '图片', video: '视频', chat: '对话' }
-const props = defineProps<{ initial: { base: string; configured: boolean; models: PlatformModels } }>()
+const props = defineProps<{ initial: ProviderSettings }>()
+const emit = defineEmits<{ saved: []; cancel: [] }>()
+const name = ref(props.initial.name)
+const enabled = ref(props.initial.enabled)
+const endpoint = props.initial.id ? 'admin/providers/' + props.initial.id : 'admin/providers'
 const base = ref(props.initial.base)
 const key = ref('')
 const savedChoices = () => kinds.flatMap(kind => props.initial.models[kind].filter(id => !isEmbeddingModel(id))
@@ -59,7 +63,7 @@ async function discover(): Promise<{ models: DiscoveredModel[]; skipped: number 
       if (!(err instanceof TypeError || err instanceof DOMException && err.name === 'TimeoutError')) throw err
     }
   }
-  return accountRequest('admin/provider/models', 'POST', { base: address, key: token })
+  return accountRequest(endpoint + '/discover', 'POST', { base: address, key: token })
 }
 
 async function pull() {
@@ -121,8 +125,9 @@ async function save() {
   }
   pending.value = 'save'
   try {
-    await accountRequest('admin/provider', 'PUT', { base: base.value.trim(), key: key.value, models })
-    location.reload()
+    await accountRequest(endpoint, props.initial.id ? 'PUT' : 'POST', { name: name.value.trim(), enabled: enabled.value, base: base.value.trim(), key: key.value, models })
+    key.value = ''
+    emit('saved')
   } catch (e) {
     error.value = e instanceof Error ? e.message : '保存失败'
   } finally { pending.value = '' }
@@ -132,6 +137,7 @@ async function save() {
 <template>
   <form @submit.prevent="save">
     <fieldset :disabled="!!pending">
+      <label>供应商名称<input v-model="name" class="ka-input" placeholder="例如：商品图专线" maxlength="60" required /></label>
       <label>供应商地址<input v-model="base" type="url" class="ka-input" placeholder="https://api.example.com/v1" required /></label>
       <label>供应商 Key<input v-model="key" type="password" class="ka-input" autocomplete="new-password"
         :placeholder="sameProvider ? '留空沿用当前密钥' : '填写供应商提供的密钥'" /></label>
@@ -171,7 +177,9 @@ async function save() {
       <small v-else-if="!fetched">拉取后，勾选允许成员使用的模型。</small>
       <p v-if="error" role="alert">{{ error }}</p>
       <small v-else-if="feedback" role="status">{{ feedback }}</small>
-      <button class="ka-btn primary" :disabled="!count || (!sameProvider && !fetched)">{{ pending === 'save' ? '正在保存…' : '保存供应商' }}</button>
+      <label class="model-check"><input v-model="enabled" type="checkbox" />向成员开放此供应商</label>
+      <div class="editor-actions"><button type="button" class="ka-btn" @click="$emit('cancel')">取消</button>
+      <button class="ka-btn primary" :disabled="!name.trim() || !count || (!sameProvider && !fetched)">{{ pending === 'save' ? '正在保存…' : '保存供应商' }}</button></div>
     </fieldset>
   </form>
 </template>
@@ -180,6 +188,7 @@ async function save() {
 fieldset { display: grid; gap: 14px; padding: 0; margin: 0; min-width: 0; border: 0; }
 label { display: grid; gap: 6px; font-size: 13px; color: var(--st-text-2); }
 .model-heading, .model-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .model-heading strong { font-size: 14px; }
 .model-report { display: grid; gap: 5px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .model-report summary { cursor: pointer; color: var(--st-text-2); }
