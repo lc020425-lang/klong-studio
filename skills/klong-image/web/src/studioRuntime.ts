@@ -1575,12 +1575,6 @@ class BrowserRuntime implements StudioRuntime {
 
   private async createVideoJob(payload: Record<string, any>, model: string) {
     const prompt = String(payload.prompt || '').trim()
-    if (!prompt) throw new Error('请输入视频提示词')
-    const { connection, apiKey } = await this.resolveConnection(payload.connection_id, model)
-    const seconds = Math.max(1, Math.min(30, Number(payload.seconds || 5)))
-    const resolution = String(payload.resolution || '720p').toLowerCase()
-    const aspectRatio = String(payload.aspect_ratio || '16:9')
-    const taskMode = String(payload.task_mode || 'generate')
     const lastFrame = String(payload.last_frame || '').trim()
     const refs: string[] = Array.isArray(payload.reference_images) ? payload.reference_images.map(String).filter(Boolean) : []
     if (Array.isArray(payload.reference_asset_ids)) {
@@ -1589,6 +1583,14 @@ class BrowserRuntime implements StudioRuntime {
         if (asset?.remote_url) refs.push(asset.remote_url)
       }
     }
+    const isGrokSingleFirst = model.toLowerCase() === 'grok-imagine-video-1.5' && refs.length === 1 && !lastFrame
+    if (!prompt && !isGrokSingleFirst) throw new Error('请输入视频提示词')
+    const { connection, apiKey } = await this.resolveConnection(payload.connection_id, model)
+    const seconds = Math.max(1, Math.min(30, Number(payload.seconds || 5)))
+    const resolution = String(payload.resolution || '720p').toLowerCase()
+    const aspectRatio = String(payload.aspect_ratio || '16:9')
+    const taskMode = String(payload.task_mode || 'generate')
+    const h3Style = Number(payload.style || 0)
     const createdAt = nowIso()
     const job: Record<string, any> = {
       id: randomId().slice(0, 16),
@@ -1607,6 +1609,7 @@ class BrowserRuntime implements StudioRuntime {
       aspect_ratio: aspectRatio,
       resolution,
       seconds,
+      ...(h3Style >= 1 && h3Style <= 4 ? { style: h3Style } : {}),
       count: 1,
       concurrency: 1,
       progress: [],
@@ -1637,17 +1640,20 @@ class BrowserRuntime implements StudioRuntime {
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: job.model,
-          prompt: job.prompt,
+          ...(job.prompt ? { prompt: job.prompt } : {}),
           seconds: job.seconds,
           resolution: effectiveRes,
           aspect_ratio: job.aspect_ratio,
+          ...(lowerModel === 'minimax-h3' && Number(job.style) >= 1 && Number(job.style) <= 4 ? { style: Number(job.style) } : {}),
           ...(lowerModel.startsWith('seedance') && taskMode !== 'generate' ? { task_mode: taskMode } : {}),
           ...(safeLastFrame
             ? {
                 last_frame: safeLastFrame,
                 ...(refs.length === 1 ? { input_reference: refs[0] } : refs.length ? { reference_images: refs } : {}),
               }
-            : (refs.length ? { reference_images: refs } : {})),
+            : (lowerModel === 'grok-imagine-video-1.5' && refs.length === 1
+                ? { input_reference: refs[0] }
+                : (refs.length ? { reference_images: refs } : {}))),
         }),
         credentials: 'omit',
       })

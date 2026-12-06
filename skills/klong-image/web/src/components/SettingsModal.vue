@@ -100,8 +100,18 @@
               <span>启用 Media2API 协议头</span>
             </label>
 
-            <div v-if="hasSyncedAny" style="font-size: 12px; color: var(--st-text-3)">
-              已同步模型：图像 {{ syncedCounts.image }} / 视频 {{ syncedCounts.video }} / 对话 {{ syncedCounts.chat }}
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--st-text-3)">
+              <span v-if="hasSyncedAny">
+                已同步模型：图像 {{ syncedCounts.image }} / 视频 {{ syncedCounts.video }} / 对话 {{ syncedCounts.chat }}
+              </span>
+              <button
+                type="button"
+                class="ka-link"
+                style="margin-left: auto"
+                @click="$emit('update:section', 'storage')"
+              >
+                请求超时：{{ Math.round(requestTimeout / 60) }} 分钟 (调整)
+              </button>
             </div>
 
             <div class="ka-modal-foot">
@@ -174,17 +184,28 @@
 
             <div class="ka-field" style="margin-top: 4px">
               <div class="ka-label">
-                <span>单次请求超时上限</span>
-                <small style="font-weight: 400; color: var(--st-text-3)">当前 {{ requestTimeout }} 秒</small>
+                <span>请求超时上限（默认 10 分钟）</span>
+                <div style="display: inline-flex; align-items: center; gap: 5px; font-weight: 400; color: var(--st-text-3)">
+                  <input
+                    type="number"
+                    min="1"
+                    max="30"
+                    :value="Math.round(requestTimeout / 60)"
+                    class="ka-input"
+                    style="width: 58px; height: 26px; padding: 0 7px; font-size: 12px; text-align: center"
+                    @change="$emit('update:requestTimeout', Math.max(60, Math.min(1800, (Number(($event.target as HTMLInputElement).value) || 10) * 60)))"
+                  />
+                  <small>分钟</small>
+                </div>
               </div>
               <SegmentedTabs
-                :model-value="requestTimeout"
+                :model-value="[300, 600, 900, 1200].includes(requestTimeout) ? requestTimeout : 0"
                 :options="timeoutOptions"
                 variant="capsule"
                 size="sm"
                 block
                 aria-label="请求超时上限"
-                @update:model-value="$emit('update:requestTimeout', Number($event))"
+                @update:model-value="Number($event) > 0 && $emit('update:requestTimeout', Number($event))"
               />
             </div>
 
@@ -288,10 +309,10 @@ const modalTabOptions = computed(() => [
 ])
 
 const timeoutOptions = [
-  { value: 300, label: '300 秒' },
-  { value: 600, label: '600 秒' },
-  { value: 900, label: '900 秒' },
-  { value: 1200, label: '1200 秒' },
+  { value: 300, label: '5 分钟' },
+  { value: 600, label: '10 分钟 (默认)' },
+  { value: 900, label: '15 分钟' },
+  { value: 1200, label: '20 分钟' },
 ]
 
 const retryOptions = [

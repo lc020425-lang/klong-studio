@@ -1050,42 +1050,48 @@
               <div class="ka-label">
                 <span>运镜与动作描述</span>
                 <button
-                  v-if="videoForm.model.toLowerCase().includes('seedance') && (videoReferenceAsset || videoLocalPreview)"
+                  v-if="(videoForm.model.toLowerCase().includes('seedance') || videoForm.model.toLowerCase() === 'minimax-h3') && (videoReferenceAsset || videoLocalFiles.length)"
                   type="button"
                   class="ka-link"
                   @click="insertVideoRefTag"
                 >
-                  + 插入 @图1
+                  {{ videoForm.model.toLowerCase() === 'minimax-h3' ? '+ 插入 <Picture 1>' : '+ 插入 @图1' }}
                 </button>
               </div>
               <textarea
                 v-model="videoForm.prompt"
                 class="ka-textarea"
-                placeholder="描述主体动作、镜头运动（推拉摇移 / 环绕）与光影氛围… (Cmd/Ctrl + Enter 生成)"
-                @keydown.meta.enter.prevent="!videoSubmitting && videoForm.prompt.trim() && createVideoJob()"
-                @keydown.ctrl.enter.prevent="!videoSubmitting && videoForm.prompt.trim() && createVideoJob()"
+                :placeholder="isGrokSingleFirstFrame ? '描述运镜与动作（Grok 已传单张首帧时可留空直接生成）…' : '描述主体动作、镜头运动（推拉摇移 / 环绕）与光影氛围… (Cmd/Ctrl + Enter 生成)'"
+                @keydown.meta.enter.prevent="!videoSubmitting && canSubmitVideo && createVideoJob()"
+                @keydown.ctrl.enter.prevent="!videoSubmitting && canSubmitVideo && createVideoJob()"
               ></textarea>
             </div>
 
             <div class="ka-field-row" style="align-items: flex-start; gap: 12px">
               <div class="ka-field" style="flex: 1; min-width: 0">
                 <div class="ka-label">
-                  <span>首帧参考图</span>
+                  <span>{{ videoLocalFiles.length > 1 ? `参考图 (${videoLocalFiles.length}/${maxVideoRefImages})` : '首帧 / 多参考图' }}</span>
                   <button v-if="boardImageAssets.length" type="button" class="ka-link" @click="videoAssetPickerOpen = !videoAssetPickerOpen">
                     作品选图
                   </button>
                 </div>
-                <input ref="videoFileInput" type="file" accept="image/png,image/jpeg,image/webp" style="display: none" @change="onVideoFilePick" />
+                <input ref="videoFileInput" type="file" multiple accept="image/png,image/jpeg,image/webp" style="display: none" @change="onVideoFilePick" />
                 <div class="ka-ref-grid">
                   <div v-if="videoReferenceAsset" class="ka-ref-tile">
                     <img :src="videoReferenceAsset.url" alt="" />
                     <button type="button" class="ka-ref-del" @click="videoReferenceAsset = null"><Icon icon="lucide:x" width="10" height="10" /></button>
                   </div>
-                  <div v-else-if="videoLocalPreview" class="ka-ref-tile">
-                    <img :src="videoLocalPreview" alt="" />
-                    <button type="button" class="ka-ref-del" @click="clearVideoLocalFile"><Icon icon="lucide:x" width="10" height="10" /></button>
+                  <div v-for="vf in videoLocalFiles" :key="vf.id" class="ka-ref-tile">
+                    <img :src="vf.previewUrl" :alt="vf.name" />
+                    <button type="button" class="ka-ref-del" @click="removeVideoLocalFile(vf.id)"><Icon icon="lucide:x" width="10" height="10" /></button>
                   </div>
-                  <button type="button" class="ka-ref-dash" title="上传本地首帧图" @click="videoFileInput?.click()">
+                  <button
+                    v-if="(videoLocalFiles.length + (videoReferenceAsset ? 1 : 0)) < maxVideoRefImages"
+                    type="button"
+                    class="ka-ref-dash"
+                    :title="`上传首帧或多张参考图（当前模型最多 ${maxVideoRefImages} 张）`"
+                    @click="videoFileInput?.click()"
+                  >
                     <Icon icon="lucide:plus" width="17" height="17" />
                   </button>
                 </div>
@@ -1154,6 +1160,18 @@
               />
             </div>
 
+            <div v-if="videoForm.model.toLowerCase() === 'minimax-h3'" class="ka-field">
+              <div class="ka-label"><span>镜头戏剧风格</span></div>
+              <SegmentedTabs
+                v-model="videoForm.style"
+                :options="minimaxStyleOptions"
+                variant="capsule"
+                size="sm"
+                block
+                aria-label="MiniMax H3 风格"
+              />
+            </div>
+
             <div class="ka-field">
               <div class="ka-label"><span>画幅比例</span></div>
               <div class="ka-ratio-grid" :class="currentVideoSpec.ratios.length > 4 ? 'cols-3' : 'cols-4'">
@@ -1172,7 +1190,15 @@
             </div>
 
             <div class="ka-field">
-              <div class="ka-label"><span>视频清晰度</span></div>
+              <div class="ka-label">
+                <span>视频清晰度</span>
+                <small
+                  v-if="videoForm.model.toLowerCase() === 'grok-imagine-video-1.5' && (videoLastFramePreview || (videoLocalFiles.length + (videoReferenceAsset ? 1 : 0)) > 1)"
+                  style="font-weight: 400; color: var(--st-text-3)"
+                >
+                  首尾帧/多参考最高 720p
+                </small>
+              </div>
               <SegmentedTabs
                 v-model="videoForm.resolution"
                 :options="videoResolutionTabOptions"
@@ -1186,22 +1212,34 @@
             <div class="ka-field">
               <div class="ka-label">
                 <span>镜头时长</span>
-                <small style="font-weight: 400; color: var(--st-text-3)">{{ currentVideoSpec.min_seconds }}-{{ currentVideoSpec.max_seconds }}s</small>
+                <div style="display: inline-flex; align-items: center; gap: 5px; font-weight: 400; color: var(--st-text-3)">
+                  <input
+                    v-model.number="videoForm.seconds"
+                    type="number"
+                    :min="currentVideoSpec.min_seconds"
+                    :max="currentVideoSpec.max_seconds"
+                    class="ka-input"
+                    style="width: 54px; height: 24px; padding: 0 6px; font-size: 12px; text-align: center"
+                    @change="videoForm.seconds = Math.max(currentVideoSpec.min_seconds, Math.min(currentVideoSpec.max_seconds, Math.round(Number(videoForm.seconds) || currentVideoSpec.default_seconds)))"
+                  />
+                  <small>秒 ({{ currentVideoSpec.min_seconds }}-{{ currentVideoSpec.max_seconds }}s)</small>
+                </div>
               </div>
               <SegmentedTabs
-                v-model="videoForm.seconds"
+                :model-value="availableVideoSeconds.includes(Number(videoForm.seconds)) ? Number(videoForm.seconds) : 0"
                 :options="videoSecondsTabOptions"
                 variant="capsule"
                 size="sm"
                 block
                 aria-label="镜头时长"
+                @update:model-value="Number($event) > 0 && (videoForm.seconds = Number($event))"
               />
             </div>
 
             <button
               type="button"
               class="ka-btn primary ka-submit-cta"
-              :disabled="videoSubmitting || !videoForm.prompt.trim()"
+              :disabled="videoSubmitting || !canSubmitVideo"
               @click="createVideoJob"
             >
               <Icon v-if="videoSubmitting" icon="lucide:loader-circle" class="spin" width="15" height="15" />
@@ -2132,12 +2170,12 @@ const videoForm = reactive({
   resolution: '720p',
   seconds: 5,
   task_mode: 'generate',
+  style: 1,
   filename: 'video',
   reference_url: '',
 })
 const videoReferenceAsset = ref<Record<string, any> | null>(null)
-const videoLocalFile = ref<File | null>(null)
-const videoLocalPreview = ref('')
+const videoLocalFiles = ref<ReferenceImage[]>([])
 const videoLastFrameFile = ref<File | null>(null)
 const videoLastFramePreview = ref('')
 const videoJob = ref<Job | null>(null)
@@ -2260,14 +2298,43 @@ const availableVideoSeconds = computed(() => {
   return picked.length ? picked : [spec.default_seconds]
 })
 
+const minimaxStyleOptions: TabOption<number>[] = [
+  { value: 1, label: '文戏 1' },
+  { value: 2, label: '文戏 2' },
+  { value: 3, label: '武戏 1' },
+  { value: 4, label: '武戏 2' },
+]
+
 const videoTaskModeOptions = computed<TabOption<string>[]>(() => {
   const labelMap: Record<string, string> = { generate: '常规生成', edit: '视频编辑', extend: '续拍延长' }
   return currentVideoSpec.value.modes.map((m) => ({ value: m, label: labelMap[m] || m }))
 })
 
-const videoResolutionTabOptions = computed<TabOption<string>[]>(() => (
-  currentVideoSpec.value.resolutions.map((res) => ({ value: res, label: res }))
+const maxVideoRefImages = computed(() => {
+  const low = String(videoForm.model || '').toLowerCase()
+  if (low === 'grok-imagine-video-1.5') return 14
+  if (low === 'seedance2.5' || low === 'seedance2.5-flash') return 16
+  if (low.startsWith('seedance2.0') || low === 'minimax-h3') return 9
+  return 10
+})
+
+const isGrokSingleFirstFrame = computed(() => {
+  const totalRefs = videoLocalFiles.value.length + (videoReferenceAsset.value ? 1 : 0)
+  return String(videoForm.model || '').toLowerCase() === 'grok-imagine-video-1.5' && totalRefs === 1 && !videoLastFrameFile.value
+})
+
+const canSubmitVideo = computed(() => (
+  Boolean(videoForm.prompt.trim()) || isGrokSingleFirstFrame.value
 ))
+
+const videoResolutionTabOptions = computed<TabOption<string>[]>(() => {
+  const low = String(videoForm.model || '').toLowerCase()
+  const totalRefs = videoLocalFiles.value.length + (videoReferenceAsset.value ? 1 : 0)
+  const grokNeeds720Max = low === 'grok-imagine-video-1.5' && (Boolean(videoLastFrameFile.value) || totalRefs > 1)
+  return currentVideoSpec.value.resolutions
+    .filter((res) => !(grokNeeds720Max && res === '1080p'))
+    .map((res) => ({ value: res, label: res }))
+})
 
 const videoSecondsTabOptions = computed<TabOption<number>[]>(() => (
   availableVideoSeconds.value.map((sec) => ({ value: sec, label: `${sec}s` }))
@@ -3643,6 +3710,9 @@ function onVideoLastFramePick(event: Event) {
   clearVideoLastFrame()
   videoLastFrameFile.value = first
   videoLastFramePreview.value = URL.createObjectURL(first)
+  if (String(videoForm.model || '').toLowerCase() === 'grok-imagine-video-1.5' && videoForm.resolution === '1080p') {
+    videoForm.resolution = '720p'
+  }
 }
 
 function clearInputImages() {
@@ -3658,25 +3728,41 @@ function removeInputImage(id: string) {
 }
 
 function clearVideoLocalFile() {
-  if (videoLocalPreview.value) URL.revokeObjectURL(videoLocalPreview.value)
-  videoLocalPreview.value = ''
-  videoLocalFile.value = null
+  videoLocalFiles.value.forEach((item) => URL.revokeObjectURL(item.previewUrl))
+  videoLocalFiles.value = []
+}
+
+function removeVideoLocalFile(id: string) {
+  const found = videoLocalFiles.value.find((i) => i.id === id)
+  if (found) URL.revokeObjectURL(found.previewUrl)
+  videoLocalFiles.value = videoLocalFiles.value.filter((i) => i.id !== id)
 }
 
 function onVideoFilePick(event: Event) {
   const el = event.target as HTMLInputElement
-  const first = Array.from(el.files || []).map(normalizedInputFile).find(Boolean)
+  const picked = Array.from(el.files || []).map(normalizedInputFile).filter((f): f is File => Boolean(f))
   el.value = ''
-  if (!first) return
-  videoReferenceAsset.value = null
-  clearVideoLocalFile()
-  videoLocalFile.value = first
-  videoLocalPreview.value = URL.createObjectURL(first)
+  if (!picked.length) return
+  const used = videoLocalFiles.value.length + (videoReferenceAsset.value ? 1 : 0)
+  const room = Math.max(0, maxVideoRefImages.value - used)
+  for (const f of picked.slice(0, room)) {
+    videoLocalFiles.value.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: f.name,
+      file: f,
+      previewUrl: URL.createObjectURL(f),
+    })
+  }
+  if (String(videoForm.model || '').toLowerCase() === 'grok-imagine-video-1.5' && videoForm.resolution === '1080p' && (videoLocalFiles.value.length + (videoReferenceAsset.value ? 1 : 0)) > 1) {
+    videoForm.resolution = '720p'
+  }
 }
 
 function insertVideoRefTag() {
-  if (!videoForm.prompt.includes('@图1')) {
-    videoForm.prompt = `${videoForm.prompt}${videoForm.prompt && !videoForm.prompt.endsWith(' ') ? ' ' : ''}@图1 `
+  const isH3 = videoForm.model.toLowerCase() === 'minimax-h3'
+  const tag = isH3 ? '<Picture 1>' : '@图1'
+  if (!videoForm.prompt.includes(tag)) {
+    videoForm.prompt = `${videoForm.prompt}${videoForm.prompt && !videoForm.prompt.endsWith(' ') ? ' ' : ''}${tag} `
   }
 }
 
@@ -3685,7 +3771,7 @@ const netPrefsStorageKey = 'klong-studio-net-prefs-v1'
 const initialNetPrefs = (() => {
   try { return JSON.parse(window.localStorage.getItem(netPrefsStorageKey) || '{}') || {} } catch { return {} }
 })()
-const requestTimeout = ref<number>([300, 600, 900, 1200].includes(Number(initialNetPrefs.timeout)) ? Number(initialNetPrefs.timeout) : 600)
+const requestTimeout = ref<number>((Number(initialNetPrefs.timeout) >= 60 && Number(initialNetPrefs.timeout) <= 1800) ? Number(initialNetPrefs.timeout) : 600)
 const networkRetries = ref<number>([0, 1, 2].includes(Number(initialNetPrefs.retries)) ? Number(initialNetPrefs.retries) : 1)
 const concurrencyMode = ref<string>(['auto', '1', '2', 'all'].includes(String(initialNetPrefs.concurrencyMode)) ? String(initialNetPrefs.concurrencyMode) : 'auto')
 
@@ -3700,7 +3786,7 @@ function saveNetPrefs() {
 }
 
 function setRequestTimeout(v: number) {
-  requestTimeout.value = [300, 600, 900, 1200].includes(v) ? v : 600
+  requestTimeout.value = (Number.isFinite(v) && v >= 60 && v <= 1800) ? Math.round(v) : 600
   saveNetPrefs()
 }
 
@@ -3899,8 +3985,10 @@ async function createVideoJob() {
     normalizeVideoModel()
     videoSubmitting.value = true
     const refs: string[] = []
-    if (videoLocalFile.value) refs.push(await fileData(videoLocalFile.value))
-    else if (videoForm.reference_url.trim()) refs.push(videoForm.reference_url.trim())
+    for (const vf of videoLocalFiles.value) {
+      refs.push(await fileData(vf.file))
+    }
+    if (!refs.length && videoForm.reference_url.trim()) refs.push(videoForm.reference_url.trim())
     const lastFrameData = (currentVideoSpec.value.supports_last_frame && videoLastFrameFile.value)
       ? await fileData(videoLastFrameFile.value)
       : ''
@@ -3917,7 +4005,9 @@ async function createVideoJob() {
         resolution: videoForm.resolution,
         seconds: videoForm.seconds,
         task_mode: videoForm.task_mode,
+        ...(videoForm.model.toLowerCase() === 'minimax-h3' ? { style: Number(videoForm.style) || 1 } : {}),
         filename: videoForm.filename,
+        timeout: requestTimeout.value,
         reference_images: refs,
         reference_asset_ids: assetIds,
         ...(lastFrameData ? { last_frame: lastFrameData } : {}),
@@ -4702,13 +4792,19 @@ function onPasteImages(event: ClipboardEvent) {
     event.preventDefault()
     addInputFiles(files)
   } else if (activeView.value === 'video') {
-    const first = files.map(normalizedInputFile).find(Boolean)
-    if (first) {
+    const valid = files.map(normalizedInputFile).filter((f): f is File => Boolean(f))
+    if (valid.length) {
       event.preventDefault()
-      videoReferenceAsset.value = null
-      clearVideoLocalFile()
-      videoLocalFile.value = first
-      videoLocalPreview.value = URL.createObjectURL(first)
+      const used = videoLocalFiles.value.length + (videoReferenceAsset.value ? 1 : 0)
+      const room = Math.max(0, maxVideoRefImages.value - used)
+      for (const f of valid.slice(0, room)) {
+        videoLocalFiles.value.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: f.name,
+          file: f,
+          previewUrl: URL.createObjectURL(f),
+        })
+      }
     }
   }
 }

@@ -1,160 +1,167 @@
-# 小恐龙工作台 (Klong Studio)
+<p align="center">
+  <img src="skills/klong-image/web/public/logo.png" width="96" alt="Klong Studio Logo" />
+</p>
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-10b981)](https://github.com/yukkcat/klong-studio/releases)
-[![Online Studio](https://img.shields.io/badge/Online-studio.klong.lat-3b82f6)](https://studio.klong.lat)
-[![Docs](https://img.shields.io/badge/API_Docs-docs.klong.lat-6366f1)](https://docs.klong.lat)
-[![License: MIT](https://img.shields.io/badge/License-MIT-slate.svg)](LICENSE)
+<h1 align="center">小恐龙工作台 (Klong Studio)</h1>
 
-面向创作者与开发者的开源 **AI 多智能体 + 图像生成 + 视频生成 + 提示词库** 一体化工作台及 Agent Skills 套件。
+<p align="center">面向创作者与开发者的开源 AI 多智能体 + 全系图像生成 + 全系视频生成 + 提示词库一体化工作台 &amp; Agent Skills。</p>
 
-- **在线工作台**：<https://studio.klong.lat>
-- **API 控制台**：<https://api.klong.lat>
-- **接口文档**：<https://docs.klong.lat>
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v1.0.0-111827" alt="Version v1.0.0" />
+  <img src="https://img.shields.io/badge/Vue-3.5-42b883?logo=vuedotjs&logoColor=white" alt="Vue 3.5" />
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/Docker-Multi--Arch-2496ED?logo=docker&logoColor=white" alt="Docker Ready" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981" alt="MIT License" /></a>
+</p>
 
----
-
-## 核心特性
-
-- **多引擎 Agent 对话与创作联动**
-  - **小恐龙 Agent（内置联网）**：原生支持实时联网搜索、网页正文提取、精选提示词检索，并在对话中直接发起生图与视频任务（支持审批确认或自动执行、流式深度思考展开）。
-  - **本机三大智能体无缝连接（桌面/本地模式）**：自动发现并桥接本机 **OpenAI Codex**、**Claude Code / Claude Desktop**、**Google Antigravity (`agy`)**，同步各端模型目录与思考档位（`low / medium / high / xhigh / max / ultra`），支持顶部「AI 配置」一键复制提示词交给 AI 自动挂载。
-- **全系图像生成与编辑**
-  - 完整对齐 OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）与 Gemini 原生协议（`/v1beta/models/{model}:generateContent`）。
-  - 支持 **GPT Image 2 / 2.5 / 2.6**（含 **GIF 动图**帧数/帧间隔控制、**SVG 矢量图**、局部 **Mask 蒙版重绘**、精确像素 `-exact`）、**即梦 Seedream 5.5 / 5.0 Pro**、**Grok Imagine 2.0**、**Nano Banana** 与 **Gemini 3.1 Flash / 3 Pro Image**。
-  - 支持最多 16 张参考图混排、1-100 张批量并发生成与原图尺寸解析。
-- **全系 11 款视频模型统一工作台**
-  - 一套异步任务流（`POST /v1/videos` -> 状态轮询 -> 视频归档）通调 **Seedance 2.5 / 2.0 全系**（支持文生视频、多参考图、首尾帧控制、`edit` 编辑与 `extend` 延长）、**Grok Imagine Video 1.5**、**Wan 3.0**、**MAGI-2**、**MiniMax H3** 与 **Muse Video**。
-- **精选提示词库与作品归档**
-  - 内置多来源可视化提示词画廊（一键带入 Agent 或生图台），支持作品按类型筛选、搜索、批量打包 ZIP 下载与本地目录同步。
-- **双栖安全架构（云端零串号 / 本地全能力）**
-  - **纯静态 / Docker / Vercel 模式**：所有 API Key 均采用浏览器原生不可导出 Web Crypto 密钥加密存储于访客本地 IndexedDB，多人共用同一实例完全隔离。
-  - **本机 Python 模式**：解锁本机 CLI 智能体桥接、本地磁盘共享作品夹以及一键无损热更新。
+<p align="center">
+  <a href="https://studio.klong.lat">在线工作台 (studio.klong.lat)</a>
+  &nbsp;|&nbsp; <a href="./docs/deploy.md">AI 一键部署与更新指南</a>
+  &nbsp;|&nbsp; <a href="https://docs.klong.lat">接口文档 (docs.klong.lat)</a>
+  &nbsp;|&nbsp; <a href="https://api.klong.lat/keys">获取 API 密钥</a>
+</p>
 
 ---
 
-## 快速开始
+## 核心能力
 
-### 方式一：本地完整模式（推荐，支持连接本机 Codex / Claude / Antigravity）
-
-环境要求：**Python 3.10+**（无需手动安装第三方 Python 依赖或运行 `npm`）。
-
-```bash
-git clone https://github.com/yukkcat/klong-studio.git
-cd klong-studio
-python3 skills/klong-image/scripts/prompt_studio.py
-```
-
-启动后自动打开 `http://127.0.0.1:8765`：
-1. 点击右上角 **密钥** 按钮，填入在 [api.klong.lat/keys](https://api.klong.lat/keys) 创建的令牌，点击 **测试并保存** 即可自动按分组识别对话、图片与视频模型。
-2. 如需联动本机智能体，点击顶部 **AI 配置**，一键复制配置指令粘贴给你的 Codex / Claude / Antigravity 即可自动挂载 Skill。
-
-### 方式二：Docker 容器自部署（支持服务器 / NAS 多人隔离使用）
-
-使用 GitHub Container Registry 官方多架构镜像（`linux/amd64` 与 `linux/arm64`）：
-
-```bash
-docker run -d \
-  --name klong-studio \
-  -p 8765:80 \
-  --restart unless-stopped \
-  ghcr.io/yukkcat/klong-studio:latest
-```
-
-或使用仓库内置的 `docker-compose.yml` 自行构建启动：
-
-```bash
-docker compose up -d --build
-```
-
-访问 `http://localhost:8765` 即可使用（可配合 Nginx / Caddy / Cloudflare Tunnel 绑定自定义域名对外服务）。
-
-### 方式三：一键部署到 Vercel / Cloudflare Pages
-
-仓库根目录已内置 `vercel.json`：
-- **Vercel**：导入 `yukkcat/klong-studio` 仓库直接点击 Deploy 即可，无需配置任何服务端环境变量。
-- **Cloudflare Pages**：构建命令填 `npm --prefix skills/klong-image/web ci && npm --prefix skills/klong-image/web run build`，输出目录填 `skills/klong-image/assets/prompt-studio`。
+|       | 领域           | 能力说明                                                                                                                               |
+| :---: | :------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
+|  🤖   | 多智能体工作台 | 内置联网「小恐龙 Agent」，本地模式自动发现并桥接本机 **Codex**、**Claude Code / Claude Desktop**、**Google Antigravity**，同步模型与思考档位 |
+|  🎨   | 全系生图与精修 | 完整支持 **GPT Image 2 / 2.5 / 2.6**（含 **GIF 多帧动图**、**SVG 矢量图**、**Mask 局部蒙版**、`-exact` 精确像素）、**Seedream 5.5**、**Grok Imagine 2.0**、**Nano Banana** 与 **Gemini** |
+|  🎬   | 11 款视频模型  | 一套标准异步任务流通调 **Seedance 2.5 / 2.0 全系**（生成/编辑/延长/首尾帧）、**Grok Video 1.5**（1-15s + 14 图参考 + 首尾帧）、**Wan 3.0**、**MAGI-2**、**MiniMax H3**、**Muse Video** |
+|  📚   | 精选提示词画廊 | 内置 1,700+ 多来源高质量提示词卡片，支持关键词检索、分类筛选、参考图预览以及一键带入生图台或 Agent 对话创作                             |
+|  🔒   | 双栖零串号架构 | **Docker / 云端托管**下访客密钥采用不可导出 Web Crypto 密钥加密隔离于各自浏览器 IndexedDB；**本机 Python 模式**解锁本地 CLI 桥接与共享图库 |
+|  ⚡   | 一键部署与热更 | 提供交互式命令行菜单脚本（一键安装 / 一键无缝升级），本机桌面模式自带 GitHub 版本检测与无损一键热更新                                  |
 
 ---
 
-## 作为 Agent Skill 安装使用
+## 界面展示
 
-你可以将仓库内的 `skills/klong-image` 挂载给 **Codex**、**Claude Code** 或 **Antigravity**，让 AI 在任何工程对话中直接调用小恐龙 API 生图与生视频。
+<table width="100%">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/img/studio-agent.png" alt="多引擎 Agent 对话工作台" />
+      <br /><sub><strong>多引擎 Agent 台</strong> — 内置联网检索 + 无缝切换 Codex / Claude Code / Antigravity 模型与思考档位</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/img/studio-image.png" alt="全系图像创作工作台" />
+      <br /><sub><strong>图像创作台</strong> — 12 种画幅比例、1K/2K/4K 档位、GIF/SVG/蒙版重绘与渐进式多图舞台</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/img/studio-video.png" alt="全系视频生成工作台" />
+      <br /><sub><strong>视频放映台</strong> — 通调 Seedance 2.5 / Grok 1.5 / Wan 3.0 等 11 款模型，支持多参考图与首尾帧控制</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/img/studio-prompts.png" alt="精选提示词画廊" />
+      <br /><sub><strong>提示词画廊</strong> — 多来源精选创意模板瀑布流，支持搜索筛选与一键做同款</sub>
+    </td>
+  </tr>
+</table>
 
-直接把下面这句话发给你的 AI 助手即可自动安装：
+---
+
+## 快速部署与一键更新
+
+宿主机只需 `curl` 与 `Docker`（本机联动 CLI 模式只需 `git` 与 `Python 3.10+`，无需安装 Node.js 或任何第三方依赖）。
+
+### 方式一：交互式一键部署 / 一键更新（推荐）
+
+在服务器或本地终端运行以下同一条命令，即可打开中文数字选择菜单（支持选择 **Docker 容器部署**、**本机 Python 部署** 或 **一键无缝更新**）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yukkcat/klong-studio/main/deploy/install.sh | bash
+```
+
+无交互极速安装（适合脚本或交给 AI 执行）：
+
+```bash
+# 服务器 / 1Panel Docker 部署（默认监听 127.0.0.1:8765 供反代使用）
+curl -fsSL https://raw.githubusercontent.com/yukkcat/klong-studio/main/deploy/install.sh \
+  | bash -s -- install --mode docker --install-dir /opt/klong-studio --port 8765 --bind 127.0.0.1 --non-interactive
+
+# 日后一键无缝升级至最新镜像（保留所有配置）
+curl -fsSL https://raw.githubusercontent.com/yukkcat/klong-studio/main/deploy/install.sh \
+  | bash -s -- update --install-dir /opt/klong-studio --non-interactive
+```
+
+### 方式二：复制一段话交给 AI 自动部署
+
+直接把下面这段指令复制发给你的 **Claude Code / Codex / Antigravity / Cursor / 1Panel 助手**：
+
+```text
+请参考 https://raw.githubusercontent.com/yukkcat/klong-studio/main/docs/deploy.md 帮我一键部署「小恐龙工作台 (Klong Studio)」，不要影响现有服务；若配置 OpenResty / Nginx 反向代理请将 proxy_read_timeout 与 proxy_send_timeout 设为 600s。
+```
+
+> 完整 1Panel 编排截图级步骤、反向代理防超时配置与多端指南请查看：[docs/deploy.md](./docs/deploy.md)。
+
+### 方式三：手动 Docker Compose（免克隆源码，单文件即起）
+
+在任意目录新建 `docker-compose.yml` 并执行 `docker compose up -d`：
+
+```yaml
+services:
+  klong-studio:
+    image: ghcr.io/yukkcat/klong-studio:latest
+    container_name: klong-studio
+    ports:
+      - "127.0.0.1:8765:80"
+    restart: unless-stopped
+```
+
+| 入口                 | 默认地址 / 说明                                                                 |
+| :------------------- | :------------------------------------------------------------------------------ |
+| 在线演示台           | <https://studio.klong.lat>                                                      |
+| 本地 / 容器默认入口  | `http://127.0.0.1:8765`                                                         |
+| 反向代理超时建议     | OpenResty / Nginx 请设置 `proxy_read_timeout 600s; proxy_send_timeout 600s;`    |
+
+---
+
+## 作为 Agent Skill 挂载给 AI 助手
+
+仓库内置 `skills/klong-image`，可直接挂载给 **Codex**、**Claude Code** 或 **Antigravity**，让 AI 在日常编程与创作对话中直接生图、修图与生成视频。
+
+直接发给 AI 一句话即可自动安装：
 
 ```text
 请从 https://github.com/yukkcat/klong-studio/tree/main/skills/klong-image 安装 klong-image Skill。
 ```
 
-或使用命令行手动软链 / 安装：
-
-```bash
-# Codex
-python3 ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py \
-  --repo yukkcat/klong-studio \
-  --path skills/klong-image
-
-# Claude Code / Antigravity（克隆仓库后软链）
-mkdir -p ~/.claude/skills ~/.gemini/antigravity/skills
-ln -sfn "$(pwd)/skills/klong-image" ~/.claude/skills/klong-image
-ln -sfn "$(pwd)/skills/klong-image" ~/.gemini/antigravity/skills/klong-image
-```
-
-> 不熟悉 Codex 与 CC Switch 配置？可参考图文教程：[使用 CC Switch 配置接入小恐龙 API](docs/codex-cc-switch.md)。
+或在本机启动桌面工作台后，点击顶部导航栏的 **「AI 配置」**，一键复制专属自动配置文案粘贴给对应智能体即可。不熟悉 CC Switch 配置可参考：[Codex + CC Switch 接入教程](docs/codex-cc-switch.md)。
 
 ---
 
-## 命令行直调参考
-
-安装或克隆仓库后，也可直接在终端或自动化脚本中调用内置生成引擎：
+## 命令行直调示例
 
 ```bash
-# 1. 查询当前密钥可用模型与自动识别分组
+# 查看当前密钥已开放的图像 / 视频 / 对话模型
 python3 skills/klong-image/scripts/generate.py --list-models
 
-# 2. 批量并发文生图 / GIF / SVG
+# GPT Image 2.6 文生图 / GIF 动图 / Mask 蒙版编辑
 python3 skills/klong-image/scripts/generate.py \
   --model gpt-image-2.6 \
-  --prompt "极简立体小恐龙图标，柔和工作室布光" \
+  --prompt "夏日溪边戴草帽的小橘猫钓鱼，治愈系插画" \
   --size 1024x1024 \
-  --count 4 \
-  --concurrency 2
+  --count 2
 
-# 3. 多参考图编辑与蒙版局部重绘
-python3 skills/klong-image/scripts/generate.py \
-  --model gpt-image-2.6 \
-  --input-image source.png \
-  --mask mask.png \
-  --prompt "将背景替换为清晨雪山"
-
-# 4. 异步视频生成（Seedance 2.5 / Grok / Wan 3.0 / MAGI-2 / MiniMax H3 / Muse）
+# 统一视频异步接口（Seedance 2.5 / Grok 1.5 / Wan 3.0 / MAGI-2 / MiniMax H3 / Muse）
 python3 skills/klong-image/scripts/generate_video.py \
-  --model seedance2.5 \
-  --prompt "雨夜霓虹街道，电影感缓慢推镜" \
-  --seconds 5 \
+  --model grok-imagine-video-1.5 \
+  --prompt "海面金色日出，海鸥掠过波光浪花，镜头缓慢推进" \
+  --seconds 6 \
   --resolution 720p \
   --aspect-ratio 16:9
 ```
 
 ---
 
-## 二次开发
-
-前端源码位于 `skills/klong-image/web`（Vue 3 + TypeScript + Vite），构建产物输出至 `skills/klong-image/assets/prompt-studio`：
-
-```bash
-cd skills/klong-image/web
-npm install
-npm run typecheck
-npm run build
-```
-
----
-
-## 相关链接与协议
+## 相关链接与开源协议
 
 - 在线工作台：<https://studio.klong.lat>
-- 模型定价总览：<https://api.klong.lat/pricing>
+- 部署与升级文档：[docs/deploy.md](docs/deploy.md)
+- 模型价格目录：<https://api.klong.lat/pricing>
 - 官方接口文档：<https://docs.klong.lat>
-- 安全问题反馈：[SECURITY.md](SECURITY.md)
+- 安全反馈说明：[SECURITY.md](SECURITY.md)
 - 开源协议：[MIT License](LICENSE)

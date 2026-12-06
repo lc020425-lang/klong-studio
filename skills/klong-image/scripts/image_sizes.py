@@ -28,6 +28,8 @@ def constrain_image_size(value: str) -> tuple[str, bool]:
         return "", False
     match = SIZE_PATTERN.fullmatch(normalized)
     if not match:
-        raise ValueError("--size must use WIDTHxHEIGHT, for example 1024x1024")
+        if normalized.upper() in {"1K", "2K", "4K", "AUTO", "DEFAULT"} or re.fullmatch(r"\d+:\d+", normalized):
+            return normalized, False
+        raise ValueError("--size must use WIDTHxHEIGHT, ratio, or 1K/2K/4K, for example 1024x1024")
     width, height, limited = constrain_image_dimensions(int(match.group(1)), int(match.group(2)))
     return f"{width}x{height}", limited

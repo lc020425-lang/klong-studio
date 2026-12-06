@@ -2090,9 +2090,6 @@ class Jobs:
             return dict(current)
 
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
-        prompt = clean_multiline(payload.get("prompt"))
-        if not prompt or len(prompt) > 100_000:
-            raise ValueError("prompt is required and must not exceed 100,000 characters")
         requested_media_type = clean(payload.get("media_type")).lower()
         model = clean(payload.get("model"))
         if not model:
@@ -2100,6 +2097,15 @@ class Jobs:
 
         info = resolve_model_info(model) or {}
         media_type = requested_media_type if requested_media_type in {"image", "video"} else ("video" if info.get("kind") == "video" else "image")
+        prompt = clean_multiline(payload.get("prompt"))
+        has_single_grok_ref = (
+            media_type == "video"
+            and model.lower() == "grok-imagine-video-1.5"
+            and not clean(payload.get("last_frame"))
+            and (len(payload.get("reference_images") or []) + len(payload.get("reference_asset_ids") or [])) == 1
+        )
+        if (not prompt and not has_single_grok_ref) or len(prompt) > 100_000:
+            raise ValueError("prompt is required and must not exceed 100,000 characters")
         connection = self.settings.resolve(payload.get("connection_id"), target_model=model)
 
         if media_type == "video":
@@ -2157,7 +2163,7 @@ class Jobs:
         reference_urls: list[str] = []
         raw_refs = payload.get("reference_images") or []
         if isinstance(raw_refs, list):
-            for item in raw_refs[:10]:
+            for item in raw_refs[:14]:
                 val = str(item or "").strip()
                 if val.lower().startswith(("https://", "http://", "data:image/")):
                     reference_urls.append(val)
@@ -2268,6 +2274,9 @@ class Jobs:
         vid_timeout = _nonnegative_int(payload.get("timeout"), 0)
         if vid_timeout >= 120:
             command += ["--timeout", str(min(1800, vid_timeout))]
+        vid_style = _nonnegative_int(payload.get("style"), 0)
+        if job["model"].lower() == "minimax-h3" and 1 <= vid_style <= 4:
+            command += ["--style", str(vid_style)]
 
         started_at = now_iso()
         job.update(status="running", started_at=started_at, updated_at=started_at)

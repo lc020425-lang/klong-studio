@@ -186,11 +186,12 @@ def download_video_content(base_url: str, api_key: str, task_id: str, direct_url
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_VIDEO_MODEL, help="Video model ID (e.g. seedance2.5, wan-3.0).")
-    parser.add_argument("--prompt", required=True, help="Video generation prompt.")
+    parser.add_argument("--prompt", default="", help="Video generation prompt.")
     parser.add_argument("--seconds", type=int, default=5, help="Duration in seconds (2-30).")
     parser.add_argument("--resolution", default="720p", choices=("480p", "720p", "768p", "1080p", "1088p", "1440p", "4k"))
     parser.add_argument("--aspect-ratio", default="16:9", help="Aspect ratio, e.g. 16:9, 9:16, 1:1.")
     parser.add_argument("--task-mode", default="generate", choices=("generate", "edit", "extend"))
+    parser.add_argument("--style", type=int, default=0, help="Optional MiniMax H3 drama style (1-4).")
     parser.add_argument("--reference-image", action="append", default=[], help="Reference image HTTPS URL or data URL.")
     parser.add_argument("--last-frame", default="", help="Optional ending frame HTTPS URL or data URL.")
     parser.add_argument("--resume-task-id", default="", help="Resume polling/downloading an existing remote task_id.")
@@ -333,20 +334,27 @@ def main() -> int:
                 eff_resolution = "720p"
             submit_body: dict[str, Any] = {
                 "model": args.model,
-                "prompt": args.prompt,
                 "seconds": seconds,
                 "resolution": eff_resolution,
                 "aspect_ratio": args.aspect_ratio,
             }
-            if lower_model.startswith("seedance") and args.task_mode and args.task_mode != "generate":
+            if str(args.prompt or "").strip():
+                submit_body["prompt"] = args.prompt
+            elif not (lower_model == "grok-imagine-video-1.5" and len(refs) == 1 and not last_frame_val):
+                raise ValueError("--prompt is required unless grok-imagine-video-1.5 is called with a single first-frame image")
+            if lower_model == "grok-imagine-video-1.5" and len(refs) == 1 and not last_frame_val:
+                submit_body["input_reference"] = refs[0]
+            elif lower_model.startswith("seedance") and args.task_mode and args.task_mode != "generate":
                 submit_body["task_mode"] = args.task_mode
+            if lower_model == "minimax-h3" and 1 <= int(getattr(args, "style", 0) or 0) <= 4:
+                submit_body["style"] = int(args.style)
             if last_frame_val:
                 submit_body["last_frame"] = last_frame_val
                 if len(refs) == 1:
                     submit_body["input_reference"] = refs[0]
                 elif refs:
                     submit_body["reference_images"] = refs
-            elif refs:
+            elif refs and not (lower_model == "grok-imagine-video-1.5" and len(refs) == 1):
                 submit_body["reference_images"] = refs
 
             created = request_json(api_endpoint(base_url, "/v1/videos"), api_key, submit_body, timeout=60, retries=3)

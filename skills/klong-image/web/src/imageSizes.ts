@@ -26,19 +26,19 @@ export type ImageSizePreset = {
 export const MAX_IMAGE_EDGE = 3840
 export const MAX_IMAGE_PIXELS = 8_294_400
 
-const BASE_IMAGE_SIZES: Record<Exclude<ImageRatio, 'auto'>, readonly [number, number]> = {
-  '1:1': [1024, 1024],
-  '16:9': [1920, 1080],
-  '9:16': [1080, 1920],
-  '4:3': [1365, 1024],
-  '3:4': [1024, 1365],
-  '3:2': [1536, 1024],
-  '2:3': [1024, 1536],
-  '21:9': [1584, 672],
-  '5:4': [1152, 928],
-  '4:5': [928, 1152],
-  '3:1': [1536, 512],
-  '1:3': [512, 1536],
+const OFFICIAL_IMAGE_SIZE_MATRIX: Record<Exclude<ImageRatio, 'auto'>, Record<Exclude<ImageResolution, 'auto'>, readonly [number, number]>> = {
+  '1:1': { '1K': [1024, 1024], '2K': [2048, 2048], '4K': [2880, 2880] },
+  '16:9': { '1K': [1280, 720], '2K': [2048, 1152], '4K': [3840, 2160] },
+  '9:16': { '1K': [720, 1280], '2K': [1152, 2048], '4K': [2160, 3840] },
+  '4:3': { '1K': [1024, 768], '2K': [2048, 1536], '4K': [3312, 2480] },
+  '3:4': { '1K': [768, 1024], '2K': [1536, 2048], '4K': [2480, 3312] },
+  '3:2': { '1K': [1152, 768], '2K': [2304, 1536], '4K': [3520, 2352] },
+  '2:3': { '1K': [768, 1152], '2K': [1536, 2304], '4K': [2352, 3520] },
+  '21:9': { '1K': [1344, 576], '2K': [2688, 1152], '4K': [3840, 1648] },
+  '5:4': { '1K': [1152, 928], '2K': [2048, 1632], '4K': [3200, 2560] },
+  '4:5': { '1K': [928, 1152], '2K': [1632, 2048], '4K': [2560, 3200] },
+  '3:1': { '1K': [1536, 512], '2K': [3072, 1024], '4K': [3840, 1280] },
+  '1:3': { '1K': [512, 1536], '2K': [1024, 3072], '4K': [1280, 3840] },
 }
 
 const GEMINI_BASE_IMAGE_SIZES: Record<Exclude<ImageRatio, 'auto'>, readonly [number, number]> = {
@@ -110,9 +110,8 @@ export function imageSizeFor(ratio: ImageRatio, resolution: ImageResolution): Im
   if (ratio === 'auto' || resolution === 'auto') {
     return { value: 'auto', ratio: 'auto', resolution: 'auto' }
   }
-  const [baseWidth, baseHeight] = BASE_IMAGE_SIZES[ratio]
-  const multiplier = RESOLUTION_MULTIPLIERS[resolution]
-  const constrained = constrainImageDimensions(baseWidth * multiplier, baseHeight * multiplier)
+  const [targetWidth, targetHeight] = OFFICIAL_IMAGE_SIZE_MATRIX[ratio][resolution]
+  const constrained = constrainImageDimensions(targetWidth, targetHeight)
   return {
     value: `${constrained.width}x${constrained.height}`,
     ratio,
